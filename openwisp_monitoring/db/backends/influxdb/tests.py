@@ -1,4 +1,9 @@
+import os
+import socketserver
+import tempfile
+import threading
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
 
 from celery.exceptions import Retry
@@ -26,7 +31,8 @@ from openwisp_monitoring.settings import MONITORING_TIMESERIES_RETRY_OPTIONS
 from openwisp_utils.tests import capture_stderr
 
 from ...exceptions import TimeseriesWriteException
-from .. import get_timeseries_database, timeseries_db
+from .. import TIMESERIES_DB, get_timeseries_database, timeseries_db
+from .client import DatabaseClient
 
 Chart = load_model("monitoring", "Chart")
 Notification = load_model("openwisp_notifications", "Notification")
@@ -41,6 +47,26 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
                 "TIMESERIES_DATABASE must be configured.",
             ):
                 get_timeseries_database()
+
+    def test_unix_socket(self):
+        class PingHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(204)
+                self.send_header("X-Influxdb-Version", "unix-socket-server")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            socket_path = os.path.join(tmp_dir, "influxdb.sock")
+            server = socketserver.ThreadingUnixStreamServer(socket_path, PingHandler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            with patch.dict(TIMESERIES_DB["OPTIONS"], {"unix_socket": socket_path}):
+                client = DatabaseClient()
+                self.assertEqual(client.db.ping(), "unix-socket-server")
 
     def test_forbidden_queries(self):
         queries = [

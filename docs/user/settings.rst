@@ -72,11 +72,15 @@ The following table describes all keys available in
 Timeseries Database Options
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-============== =====================================================
-``udp_writes`` Whether to use UDP for writing data to the timeseries
-               database
-``udp_port``   Timeseries database port for writing data using UDP
-============== =====================================================
+=============== ==========================================================
+``udp_writes``  Whether to use UDP for writing data to the timeseries
+                database
+``udp_port``    Timeseries database port for writing data using UDP
+``unix_socket`` Path of the unix socket of the timeseries database, e.g.
+                ``/var/run/influxdb/influxdb.sock``. When set, HTTP
+                requests are sent to this socket and ``HOST`` and ``PORT``
+                are not used for them. UDP writes still use ``HOST``
+=============== ==========================================================
 
 .. important::
 
