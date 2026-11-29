@@ -34,6 +34,7 @@ class TestFullSuite(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     runner["run_full_suite"]()
             self.assertEqual(run.call_count, 2)
+            self.assertTrue(run.call_args_list[1].kwargs["check"])
 
     def test_focused_label_dispatches_to_django(self):
         label = "openwisp_monitoring.check.tests.test_models"
