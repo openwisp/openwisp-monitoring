@@ -64,3 +64,21 @@ class TestFullSuite(unittest.TestCase):
             self.assertEqual(result.exception.code, 2)
             self.assertIn("Unsupported test argument", stderr.getvalue())
             execute.assert_not_called()
+
+    def test_focused_sample_label_selects_sample_configuration(self):
+        label = "openwisp2.sample_monitoring.tests"
+        with patch.dict(os.environ), patch.object(
+            sys, "path", sys.path[:]
+        ), patch.object(sys, "argv", ["runtests", label]):
+            os.environ.pop("SAMPLE_APP", None)
+            with patch("django.setup"), patch(
+                "openwisp_utils.test.runner.validate_test_labels"
+            ) as validate, patch(
+                "django.core.management.execute_from_command_line"
+            ) as execute:
+                with self.assertRaises(SystemExit) as result:
+                    runpy.run_path("runtests", run_name="__main__")
+            self.assertEqual(result.exception.code, 0)
+            self.assertEqual(os.environ["SAMPLE_APP"], "1")
+            validate.assert_called_once()
+            execute.assert_called_once_with(["runtests", "test", label])
