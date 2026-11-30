@@ -5,7 +5,7 @@ from django.core.asgi import get_asgi_application
 
 django_asgi_app = get_asgi_application()
 
-from openwisp_controller.routing import get_routes  # isort: skip
+from openwisp_controller.routing import get_routes  # isort: skip  # noqa: E402
 
 application = ProtocolTypeRouter(
     {
