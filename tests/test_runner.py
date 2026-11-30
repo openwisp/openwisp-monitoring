@@ -1,0 +1,84 @@
+"""Check monitoring full-suite configuration selection."""
+
+import contextlib
+import io
+import os
+import runpy
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+
+class TestFullSuite(unittest.TestCase):
+    def test_full_suite_selects_default_sample_and_udp(self):
+        inherited = {"SAMPLE_APP": "1", "TIMESERIES_UDP": "1"}
+        with patch.dict(os.environ, inherited), patch.object(sys, "path", sys.path[:]):
+            runner = runpy.run_path("runtests")
+            with patch("subprocess.run") as run:
+                runner["run_full_suite"]()
+            calls = run.call_args_list
+            self.assertEqual(len(calls), 6)
+            self.assertNotIn("SAMPLE_APP", calls[1].kwargs["env"])
+            self.assertNotIn("TIMESERIES_UDP", calls[1].kwargs["env"])
+            self.assertEqual(calls[2].kwargs["env"]["SAMPLE_APP"], "1")
+            self.assertNotIn("TIMESERIES_UDP", calls[2].kwargs["env"])
+            self.assertEqual(calls[3].kwargs["env"]["TIMESERIES_UDP"], "1")
+            self.assertNotIn("SAMPLE_APP", calls[3].kwargs["env"])
+
+    def test_full_suite_stops_on_coverage_failure(self):
+        with patch.dict(os.environ), patch.object(sys, "path", sys.path[:]):
+            runner = runpy.run_path("runtests")
+            failure = subprocess.CalledProcessError(1, "coverage")
+            with patch("subprocess.run", side_effect=[None, failure]) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    runner["run_full_suite"]()
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(run.call_args_list[1].kwargs["check"])
+
+    def test_focused_label_dispatches_to_django(self):
+        label = "openwisp_monitoring.check.tests.test_models"
+        with patch.dict(os.environ, {"SAMPLE_APP": "1"}), patch.object(
+            sys, "path", sys.path[:]
+        ), patch.object(sys, "argv", ["runtests", label, "--failfast"]):
+            with patch("django.setup"), patch(
+                "openwisp_utils.test.runner.validate_test_labels"
+            ) as validate, patch(
+                "django.core.management.execute_from_command_line"
+            ) as execute:
+                with self.assertRaises(SystemExit) as result:
+                    runpy.run_path("runtests", run_name="__main__")
+            self.assertEqual(result.exception.code, 0)
+            self.assertNotIn("SAMPLE_APP", os.environ)
+            validate.assert_called_once()
+            execute.assert_called_once_with(["runtests", "test", label, "--failfast"])
+
+    def test_suite_rejects_unsupported_options(self):
+        with patch.dict(os.environ), patch.object(
+            sys, "path", sys.path[:]
+        ), patch.object(sys, "argv", ["runtests", "--suite", "--invalid"]):
+            with patch("django.core.management.execute_from_command_line") as execute:
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as result:
+                        runpy.run_path("runtests", run_name="__main__")
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("Unsupported test argument", stderr.getvalue())
+            execute.assert_not_called()
+
+    def test_focused_sample_label_selects_sample_configuration(self):
+        label = "openwisp2.sample_monitoring.tests"
+        with patch.dict(os.environ), patch.object(
+            sys, "path", sys.path[:]
+        ), patch.object(sys, "argv", ["runtests", label]):
+            os.environ.pop("SAMPLE_APP", None)
+            with patch("django.setup"), patch(
+                "openwisp_utils.test.runner.validate_test_labels"
+            ) as validate, patch(
+                "django.core.management.execute_from_command_line"
+            ) as execute:
+                with self.assertRaises(SystemExit) as result:
+                    runpy.run_path("runtests", run_name="__main__")
+            self.assertEqual(result.exception.code, 0)
+            self.assertEqual(os.environ["SAMPLE_APP"], "1")
+            validate.assert_called_once()
+            execute.assert_called_once_with(["runtests", "test", label])
