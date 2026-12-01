@@ -12,10 +12,14 @@ class UnixSocketConnection(HTTPConnection):
 
     def _new_conn(self):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        # urllib3 uses a sentinel object when no timeout is configured
-        if isinstance(self.timeout, (int, float)):
-            sock.settimeout(self.timeout)
-        sock.connect(self.socket_path)
+        try:
+            # urllib3 uses a sentinel object when no timeout is configured
+            if isinstance(self.timeout, (int, float)):
+                sock.settimeout(self.timeout)
+            sock.connect(self.socket_path)
+        except OSError:
+            sock.close()
+            raise
         return sock
 
 
@@ -39,6 +43,10 @@ class UnixSocketAdapter(HTTPAdapter):
         super().__init__(**kwargs)
 
     def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+        return self.pool
+
+    # requests < 2.32 calls this method instead of the one above
+    def get_connection(self, url, proxies=None):
         return self.pool
 
     def close(self):

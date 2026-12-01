@@ -1,4 +1,5 @@
 import os
+import socket
 import socketserver
 import tempfile
 import threading
@@ -6,6 +7,7 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
 
+import requests
 from celery.exceptions import Retry
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.test import TestCase, tag
@@ -67,6 +69,18 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
             with patch.dict(TIMESERIES_DB["OPTIONS"], {"unix_socket": socket_path}):
                 client = DatabaseClient()
                 self.assertEqual(client.db.ping(), "unix-socket-server")
+                adapter = client.db._session.get_adapter("http://localhost")
+                self.assertIs(adapter.get_connection("http://localhost"), adapter.pool)
+            missing_path = os.path.join(tmp_dir, "missing.sock")
+            with patch.dict(TIMESERIES_DB["OPTIONS"], {"unix_socket": missing_path}):
+                with patch("socket.socket.close", autospec=True) as mocked_close:
+                    with self.assertRaises(requests.exceptions.ConnectionError):
+                        DatabaseClient().db.ping()
+            closed = [call.args[0] for call in mocked_close.call_args_list]
+            self.assertTrue(
+                any(sock.family == socket.AF_UNIX for sock in closed),
+                "the socket was not closed after the failed connection",
+            )
 
     def test_forbidden_queries(self):
         queries = [
