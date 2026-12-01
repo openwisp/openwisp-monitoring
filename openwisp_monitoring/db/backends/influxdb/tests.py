@@ -1,8 +1,11 @@
 import os
+import shutil
 import socket
 import socketserver
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
@@ -53,6 +56,8 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
     def test_unix_socket(self):
         class PingHandler(BaseHTTPRequestHandler):
             def do_GET(self):
+                # slow enough for concurrent requests to overlap
+                time.sleep(0.1)
                 self.send_response(204)
                 self.send_header("X-Influxdb-Version", "unix-socket-server")
                 self.end_headers()
@@ -60,26 +65,42 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
             def log_message(self, *args):
                 pass
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            socket_path = os.path.join(tmp_dir, "influxdb.sock")
-            server = socketserver.ThreadingUnixStreamServer(socket_path, PingHandler)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            self.addCleanup(server.server_close)
-            self.addCleanup(server.shutdown)
-            with patch.dict(TIMESERIES_DB["OPTIONS"], {"unix_socket": socket_path}):
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir)
+        socket_path = os.path.join(tmp_dir, "influxdb.sock")
+        server = socketserver.ThreadingUnixStreamServer(socket_path, PingHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        options = {"unix_socket": socket_path}
+
+        with self.subTest("requests go through the socket"):
+            with patch.dict(TIMESERIES_DB["OPTIONS"], options):
+                self.assertEqual(DatabaseClient().db.ping(), "unix-socket-server")
+
+        with self.subTest("every client uses the socket when UDP writes are on"):
+            with patch.dict(TIMESERIES_DB["OPTIONS"], udp_writes=True, **options):
                 client = DatabaseClient()
-                self.assertEqual(client.db.ping(), "unix-socket-server")
-                adapter = client.db._session.get_adapter("http://localhost")
-                # each requests version uses one of these methods
-                request = requests.Request("GET", "http://localhost/ping").prepare()
-                for connection in (
-                    adapter.get_connection_with_tls_context(request, True),
-                    adapter._get_connection(request, True),
-                    adapter.get_connection("http://localhost"),
-                ):
-                    self.assertIs(connection, adapter.pool)
-            missing_path = os.path.join(tmp_dir, "missing.sock")
-            with patch.dict(TIMESERIES_DB["OPTIONS"], {"unix_socket": missing_path}):
+                for name in ("default", "short", "__all__"):
+                    self.assertEqual(client.dbs[name].ping(), "unix-socket-server")
+
+        with self.subTest("concurrent requests do not fill up the pool"):
+            with patch.dict(TIMESERIES_DB["OPTIONS"], options):
+                db = DatabaseClient().db
+                with self.assertNoLogs("urllib3.connectionpool", "WARNING"):
+                    with ThreadPoolExecutor(max_workers=5) as executor:
+                        results = list(executor.map(lambda _: db.ping(), range(5)))
+            self.assertEqual(set(results), {"unix-socket-server"})
+
+        with self.subTest("the client keeps working after close()"):
+            with patch.dict(TIMESERIES_DB["OPTIONS"], options):
+                db = DatabaseClient().db
+                db.close()
+                self.assertEqual(db.ping(), "unix-socket-server")
+
+        with self.subTest("the socket is closed when connecting fails"):
+            missing = {"unix_socket": os.path.join(tmp_dir, "missing.sock")}
+            with patch.dict(TIMESERIES_DB["OPTIONS"], missing):
                 with patch("socket.socket.close", autospec=True) as mocked_close:
                     with self.assertRaises(requests.exceptions.ConnectionError):
                         DatabaseClient().db.ping()

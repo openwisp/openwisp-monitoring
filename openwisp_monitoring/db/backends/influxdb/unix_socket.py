@@ -1,4 +1,5 @@
 import socket
+from functools import partial
 
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection
@@ -6,8 +7,8 @@ from urllib3.connectionpool import HTTPConnectionPool
 
 
 class UnixSocketConnection(HTTPConnection):
-    def __init__(self, socket_path, **kwargs):
-        super().__init__("localhost", **kwargs)
+    def __init__(self, *args, socket_path, **kwargs):
+        super().__init__(*args, **kwargs)
         self.socket_path = socket_path
 
     def _new_conn(self):
@@ -24,14 +25,7 @@ class UnixSocketConnection(HTTPConnection):
 
 
 class UnixSocketConnectionPool(HTTPConnectionPool):
-    def __init__(self, socket_path, **kwargs):
-        super().__init__("localhost", **kwargs)
-        self.socket_path = socket_path
-
-    def _new_conn(self):
-        return UnixSocketConnection(
-            self.socket_path, timeout=self.timeout.connect_timeout
-        )
+    ConnectionCls = UnixSocketConnection
 
 
 class UnixSocketAdapter(HTTPAdapter):
@@ -39,19 +33,12 @@ class UnixSocketAdapter(HTTPAdapter):
 
     def __init__(self, socket_path, **kwargs):
         self.socket_path = socket_path
-        self.pool = UnixSocketConnectionPool(socket_path)
         super().__init__(**kwargs)
 
-    def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
-        return self.pool
-
-    # requests 2.32.0 and 2.32.1 call this name instead
-    _get_connection = get_connection_with_tls_context
-
-    # requests < 2.32 calls this method instead
-    def get_connection(self, url, proxies=None):
-        return self.pool
-
-    def close(self):
-        self.pool.close()
-        super().close()
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        # Only the pool class changes: requests keeps managing the pools
+        # (size, reuse after close()) in the same way on every version.
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": partial(UnixSocketConnectionPool, socket_path=self.socket_path)
+        }
