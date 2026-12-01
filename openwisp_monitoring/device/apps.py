@@ -188,7 +188,9 @@ class DeviceMonitoringConfig(AppConfig):
         if instance.is_active is False:
             from .tasks import handle_disabled_organization
 
-            handle_disabled_organization.delay(str(instance.id))
+            transaction_on_commit(
+                lambda: handle_disabled_organization.delay(str(instance.id))
+            )
 
     def device_recovery_detection(self):
         if not app_settings.DEVICE_RECOVERY_DETECTION:

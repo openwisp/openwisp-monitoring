@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+from django.db import transaction
 from django.urls import reverse
 from openwisp_notifications.signals import notify
 from swapper import load_model
@@ -163,3 +164,24 @@ class TestTransactions(CreateConnectionsMixin, DeviceMonitoringTransactionTestca
         dc.is_working = True
         dc.save()
         perform_check.assert_not_called()
+
+    @patch("openwisp_monitoring.device.tasks.handle_disabled_organization.delay")
+    def test_organization_post_save_transaction(self, mocked_task):
+        org = self._create_org()
+
+        with self.subTest("Task is not dispatched when transaction rolls back"):
+            try:
+                with transaction.atomic():
+                    org.is_active = False
+                    org.save()
+                    raise RuntimeError("Rollback transaction")
+            except RuntimeError:
+                pass
+            mocked_task.assert_not_called()
+
+        with self.subTest("Task is dispatched after transaction commits"):
+            with transaction.atomic():
+                org.is_active = False
+                org.save()
+                mocked_task.assert_not_called()
+            mocked_task.assert_called_once_with(str(org.id))
