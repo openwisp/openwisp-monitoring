@@ -70,7 +70,14 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
                 client = DatabaseClient()
                 self.assertEqual(client.db.ping(), "unix-socket-server")
                 adapter = client.db._session.get_adapter("http://localhost")
-                self.assertIs(adapter.get_connection("http://localhost"), adapter.pool)
+                # each requests version uses one of these methods
+                request = requests.Request("GET", "http://localhost/ping").prepare()
+                for connection in (
+                    adapter.get_connection_with_tls_context(request, True),
+                    adapter._get_connection(request, True),
+                    adapter.get_connection("http://localhost"),
+                ):
+                    self.assertIs(connection, adapter.pool)
             missing_path = os.path.join(tmp_dir, "missing.sock")
             with patch.dict(TIMESERIES_DB["OPTIONS"], {"unix_socket": missing_path}):
                 with patch("socket.socket.close", autospec=True) as mocked_close:

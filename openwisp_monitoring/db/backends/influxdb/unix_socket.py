@@ -45,7 +45,10 @@ class UnixSocketAdapter(HTTPAdapter):
     def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
         return self.pool
 
-    # requests < 2.32 calls this method instead of the one above
+    # requests 2.32.0 and 2.32.1 call this name instead
+    _get_connection = get_connection_with_tls_context
+
+    # requests < 2.32 calls this method instead
     def get_connection(self, url, proxies=None):
         return self.pool
 
