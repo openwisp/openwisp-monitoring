@@ -48,14 +48,16 @@ def check_wifi_clients_snooze_schedule(app_configs, **kwargs):
             if "-" not in start and "-" not in end:
                 datetime.strptime(start, "%H:%M")
                 datetime.strptime(end, "%H:%M")
+            # Python 3.15 requires a year to parse dates. 1900 was the implicit
+            # default and, not being a leap year, keeps "02-29" invalid.
             # Check if both are date format (MM-DD)
             elif ":" not in start and ":" not in end:
-                datetime.strptime(start, "%m-%d")
-                datetime.strptime(end, "%m-%d")
+                datetime.strptime(f"1900-{start}", "%Y-%m-%d")
+                datetime.strptime(f"1900-{end}", "%Y-%m-%d")
             # Check if both are date-time format (MM-DD HH:MM)
             elif len(start.split()) == 2 and len(end.split()) == 2:
-                datetime.strptime(start, "%m-%d %H:%M")
-                datetime.strptime(end, "%m-%d %H:%M")
+                datetime.strptime(f"1900-{start}", "%Y-%m-%d %H:%M")
+                datetime.strptime(f"1900-{end}", "%Y-%m-%d %H:%M")
             else:
                 errors.append(
                     Error(
