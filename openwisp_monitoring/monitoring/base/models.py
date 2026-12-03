@@ -57,7 +57,9 @@ def get_metric_cache_key(*args, **kwargs):
     cache_key.append("content_type_id={}".format(content_type_id))
     for key in ["object_id", "configuration"]:
         cache_key.append("{}={}".format(key, kwargs.get(key)))
-    main_tags = json.dumps(kwargs.get("main_tags") or {}, sort_keys=True)
+    main_tags = json.dumps(
+        kwargs.get("main_tags") or {}, sort_keys=True, cls=DjangoJSONEncoder
+    )
     cache_key.append("main_tags={}".format(main_tags))
     cache_key = ",".join(cache_key)
     return cache_key

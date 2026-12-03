@@ -45,6 +45,19 @@ class TestModels(TestMonitoringMixin, TestCase):
         self.assertEqual(metric.main_tags["date"], "2026-05-14")
         self.assertEqual(metric.extra_tags["date"], "2026-05-14")
 
+        with self.subTest("cached lookup and save"):
+            options = dict(
+                name="Dated metric",
+                configuration="test_metric",
+                main_tags={"date": date(2026, 5, 14)},
+            )
+            metric, created = Metric._get_or_create(**options)
+            self.assertTrue(created)
+            metric.name = "Renamed"
+            metric.save()
+            _, created = Metric._get_or_create(**options)
+            self.assertFalse(created)
+
     def test_chart_str(self):
         c = self._create_chart()
         self.assertEqual(str(c), c.label)
