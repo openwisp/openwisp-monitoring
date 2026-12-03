@@ -78,6 +78,15 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
             with patch.dict(TIMESERIES_DB["OPTIONS"], options):
                 self.assertEqual(DatabaseClient().db.ping(), "unix-socket-server")
 
+        with self.subTest("a proxy from the environment is not used"):
+            proxy_env = {"HTTP_PROXY": "http://127.0.0.1:9"}
+            with patch.dict(TIMESERIES_DB["OPTIONS"], options):
+                with patch.dict(os.environ, proxy_env):
+                    for name in ("http_proxy", "no_proxy", "NO_PROXY"):
+                        os.environ.pop(name, None)
+                    db = DatabaseClient().db
+                    self.assertEqual(db.ping(), "unix-socket-server")
+
         with self.subTest("every client uses the socket when UDP writes are on"):
             with patch.dict(TIMESERIES_DB["OPTIONS"], udp_writes=True, **options):
                 client = DatabaseClient()

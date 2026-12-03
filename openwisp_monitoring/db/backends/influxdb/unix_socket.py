@@ -42,3 +42,11 @@ class UnixSocketAdapter(HTTPAdapter):
         self.poolmanager.pool_classes_by_scheme = {
             "http": partial(UnixSocketConnectionPool, socket_path=self.socket_path)
         }
+
+    def send(
+        self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None
+    ):
+        # With a proxy (e.g. from HTTP_PROXY) requests uses a proxy manager
+        # instead of the pool manager above, so the request would not go
+        # through the socket. The socket is local, it never needs a proxy.
+        return super().send(request, stream, timeout, verify, cert, proxies=None)
