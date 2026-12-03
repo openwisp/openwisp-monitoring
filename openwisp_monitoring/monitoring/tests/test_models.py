@@ -170,6 +170,27 @@ class TestModels(TestMonitoringMixin, TestCase):
             metric.refresh_from_db()
             self.assertEqual(metric.extra_tags, {"a": "1"})
 
+    def test_get_or_create_cache_invalidated(self):
+        obj = self._create_user()
+        ct = ContentType.objects.get_for_model(get_user_model())
+        for content_type in ({"content_type_id": ct.id}, {"content_type": ct}):
+            with self.subTest(content_type=list(content_type)[0]):
+                options = dict(
+                    name="lan traffic",
+                    configuration="test_metric",
+                    key="lan",
+                    object_id=str(obj.pk),
+                    main_tags={"ifname": "lan"},
+                    **content_type,
+                )
+                metric, created = Metric._get_or_create(**options)
+                self.assertTrue(created)
+                Metric._get_or_create(**options)
+                metric.delete()
+                metric, created = Metric._get_or_create(**options)
+                self.assertTrue(created)
+                metric.delete()
+
     def test_get_or_create_integrity_error(self):
         with patch.object(
             Metric.objects,

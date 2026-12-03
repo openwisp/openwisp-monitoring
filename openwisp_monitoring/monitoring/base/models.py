@@ -51,9 +51,14 @@ def get_metric_cache_key(*args, **kwargs):
             kwargs.get("key", kwargs.get("name", kwargs.get("configuration")))
         )
     )
-    for key in ["content_type_id", "object_id", "configuration"]:
+    content_type_id = kwargs.get("content_type_id")
+    if content_type_id is None and kwargs.get("content_type"):
+        content_type_id = kwargs["content_type"].pk
+    cache_key.append("content_type_id={}".format(content_type_id))
+    for key in ["object_id", "configuration"]:
         cache_key.append("{}={}".format(key, kwargs.get(key)))
-    cache_key.append("main_tags={}".format(kwargs.get("main_tags", OrderedDict())))
+    main_tags = json.dumps(kwargs.get("main_tags") or {}, sort_keys=True)
+    cache_key.append("main_tags={}".format(main_tags))
     cache_key = ",".join(cache_key)
     return cache_key
 
