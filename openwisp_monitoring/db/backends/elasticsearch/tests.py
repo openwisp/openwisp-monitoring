@@ -3,6 +3,7 @@ Elasticsearch Database Client Tests
 """
 
 import json
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, call, patch
 from uuid import UUID
@@ -386,7 +387,23 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
     def test_build_index_template_uses_data_stream_settings(self):
         body = self.timeseries_db._build_index_template_body(SHORT_RP)
         self.assertEqual(body["index_patterns"], ["openwisp2-short"])
+        template_hash = body["_meta"].pop("openwisp_template_hash")
+        self.assertRegex(template_hash, r"^[0-9a-f]{64}$")
         self.assertEqual(body["_meta"], _resource_metadata())
+        self.assertEqual(
+            self.timeseries_db._build_index_template_body(SHORT_RP)["_meta"][
+                "openwisp_template_hash"
+            ],
+            template_hash,
+            "The template hash must be stable across calls",
+        )
+        self.assertNotEqual(
+            self.timeseries_db._build_index_template_body()["_meta"][
+                "openwisp_template_hash"
+            ],
+            template_hash,
+            "Different templates must have different hashes",
+        )
         settings_body = body["template"]["settings"]
         self.assertEqual(settings_body["index.lifecycle.name"], "openwisp2-short-ilm")
         self.assertNotIn("lifecycle", body["template"])
@@ -579,6 +596,110 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
         self.assertEqual(mock_db.indices.put_index_template.call_count, 2)
         self.assertEqual(mock_db.indices.create_data_stream.call_count, 1)
         self.assertEqual(mock_exists.call_count, 2)
+
+    @patch.object(DatabaseClient, "_data_stream_exists", return_value=True)
+    def test_ensure_data_stream_resources_skips_when_matching(self, mock_exists):
+        mock_db = self._mock_db()
+        mock_db.ilm.get_lifecycle.return_value = {
+            "openwisp2-short-ilm": {
+                "policy": {
+                    "_meta": _resource_metadata(),
+                    "phases": {
+                        "hot": {
+                            "actions": {
+                                "rollover": {
+                                    "max_age": "1d",
+                                    "max_primary_shard_size": "50gb",
+                                }
+                            }
+                        },
+                        "delete": {"min_age": "86400s"},
+                    },
+                }
+            }
+        }
+        mock_db.indices.get_index_template.return_value = {
+            "index_templates": [
+                {
+                    "name": "openwisp2-short-template",
+                    "index_template": self.timeseries_db._build_index_template_body(
+                        SHORT_RP
+                    ),
+                }
+            ]
+        }
+        self.timeseries_db._ensure_data_stream_resources(SHORT_RP, "24h0m0s")
+        mock_db.ilm.put_lifecycle.assert_not_called()
+        mock_db.indices.put_index_template.assert_not_called()
+        mock_db.indices.create_data_stream.assert_not_called()
+
+    @patch.object(DatabaseClient, "_data_stream_exists", return_value=True)
+    @patch.object(
+        DatabaseClient, "_lifecycle_policy_exists_and_matches", return_value=True
+    )
+    def test_ensure_data_stream_resources_updates_changed_template(self, *args):
+        current = self.timeseries_db._build_index_template_body(SHORT_RP)
+        missing_hash = deepcopy(current)
+        del missing_hash["_meta"]["openwisp_template_hash"]
+        stale_hash = deepcopy(current)
+        stale_hash["_meta"]["openwisp_template_hash"] = "0" * 64
+        with patch.object(DatabaseClient, "_OPENWISP_INDEX_TEMPLATE_PRIORITY", 501):
+            changed_in_code = self.timeseries_db._build_index_template_body(SHORT_RP)
+        cases = (
+            ("missing hash", missing_hash),
+            ("stale hash", stale_hash),
+            ("template changed in code", changed_in_code),
+        )
+        for name, stored in cases:
+            with self.subTest(name):
+                mock_db = self._mock_db()
+                mock_db.indices.get_index_template.return_value = {
+                    "index_templates": [
+                        {"name": "openwisp2-short-template", "index_template": stored}
+                    ]
+                }
+                self.timeseries_db._ensure_data_stream_resources(SHORT_RP, "24h0m0s")
+                mock_db.indices.put_index_template.assert_called_once()
+                mock_db.ilm.put_lifecycle.assert_not_called()
+
+    @patch.object(DatabaseClient, "_data_stream_exists", return_value=True)
+    def test_ensure_data_stream_resources_updates_when_duration_differs(
+        self, mock_exists
+    ):
+        mock_db = self._mock_db()
+        mock_db.ilm.get_lifecycle.return_value = {
+            "openwisp2-short-ilm": {
+                "policy": {
+                    "_meta": _resource_metadata(),
+                    "phases": {
+                        "hot": {
+                            "actions": {
+                                "rollover": {
+                                    "max_age": "1d",
+                                    "max_primary_shard_size": "50gb",
+                                }
+                            }
+                        },
+                        "delete": {"min_age": "86400s"},
+                    },
+                }
+            }
+        }
+        mock_db.indices.get_index_template.return_value = {
+            "index_templates": [
+                {
+                    "name": "openwisp2-short-template",
+                    "index_template": self.timeseries_db._build_index_template_body(
+                        SHORT_RP
+                    ),
+                }
+            ]
+        }
+        self.timeseries_db._ensure_data_stream_resources(SHORT_RP, "48h0m0s")
+        mock_db.ilm.put_lifecycle.assert_called_once()
+        policy = mock_db.ilm.put_lifecycle.call_args.kwargs["policy"]
+        self.assertEqual(policy["phases"]["delete"]["min_age"], "172800s")
+        mock_db.indices.put_index_template.assert_not_called()
 
     @patch.object(DatabaseClient, "_ensure_data_stream_resources")
     def test_create_database_ensures_default_stream(self, mock_ensure):

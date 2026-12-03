@@ -1,13 +1,27 @@
+import logging
+
 from django.apps import AppConfig
 from django.conf import settings
-from django.db.models.signals import post_delete, post_save
+from django.db.models.signals import post_delete, post_migrate, post_save
 from django.utils.translation import gettext_lazy as _
 from swapper import get_model_name, load_model
 
 from openwisp_utils.admin_theme.menu import register_menu_group
 
-from ..db import timeseries_db
 from .configuration import get_metric_configuration, register_metric_notifications
+
+logger = logging.getLogger(__name__)
+
+
+def post_migrate_sync_timeseries(sender, **kwargs):
+    from .utils import sync_timeseries_database
+
+    try:
+        sync_timeseries_database(force=True)
+    except Exception as exc:
+        logger.warning(
+            f"Failed to synchronize time series database on post_migrate: {exc}"
+        )
 
 
 class MonitoringConfig(AppConfig):
@@ -16,7 +30,11 @@ class MonitoringConfig(AppConfig):
     verbose_name = _("Network Monitoring")
 
     def ready(self):
-        timeseries_db.create_database()
+        post_migrate.connect(
+            post_migrate_sync_timeseries,
+            sender=self,
+            dispatch_uid="monitoring_post_migrate_sync_timeseries",
+        )
         setattr(settings, "OPENWISP_ADMIN_SHOW_USERLINKS_BLOCK", True)
         metrics = get_metric_configuration()
         for metric_name, metric_config in metrics.items():

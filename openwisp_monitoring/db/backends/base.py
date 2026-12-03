@@ -107,6 +107,11 @@ class BaseTimeseriesClient(ABC):
         if db_name is not None:
             self.db_name = db_name
 
+    def ensure_synced(self) -> None:
+        from openwisp_monitoring.monitoring.utils import sync_timeseries_database
+
+        sync_timeseries_database()
+
     def validate_chart_config(self, chart_config: Mapping[str, Any]) -> None:
         pass
 

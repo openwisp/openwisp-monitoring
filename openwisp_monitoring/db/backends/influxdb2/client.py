@@ -724,6 +724,7 @@ class DatabaseClient(BaseTimeseriesClient):
             )
 
     def write(self, name: str, values: TimeseriesFields, **kwargs: Any) -> None:
+        self.ensure_synced()
         timestamp = self._get_timestamp(timestamp=kwargs.get("timestamp"))
         if kwargs.get("database") and kwargs.get("database") != self.db_name:
             logger.warning(
@@ -745,6 +746,7 @@ class DatabaseClient(BaseTimeseriesClient):
 
     def batch_write(self, metric_data: Sequence[BatchWritePayload]) -> None:
         """Write multiple data points in batch."""
+        self.ensure_synced()
         points_by_bucket = {}
         for data in metric_data:
             if data.get("database") and data.get("database") != self.db_name:
@@ -773,6 +775,7 @@ class DatabaseClient(BaseTimeseriesClient):
         self, query: str, precision: str | None = "s", **kwargs: Any
     ) -> QueryResultSet:
         """Execute a Flux query and return ResultSet-like object for backward compatibility."""
+        self.ensure_synced()
         try:
             tables = self._query_api.query(query, org=self.user)
         except Exception as exception:
@@ -810,6 +813,7 @@ class DatabaseClient(BaseTimeseriesClient):
         Note: InfluxDB 2.x with Flux does not support some v1 features.
         Raises NotImplementedError if unsupported parameters are used.
         """
+        self.ensure_synced()
         distinct_fields = kwargs.get("distinct_fields", [])
         count_fields = kwargs.get("count_fields", [])
         where = self._clean_where(kwargs.get("where", []))

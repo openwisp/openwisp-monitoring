@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 import re
 from collections.abc import Iterator, Mapping, Sequence
@@ -220,6 +222,7 @@ class DatabaseClient(BaseTimeseriesClient):
     # Wins over broad external templates that may also match OpenWISP streams.
     _OPENWISP_INDEX_TEMPLATE_PRIORITY = 500
     _RESOURCE_METADATA_KEY = "openwisp_monitoring"
+    _TEMPLATE_HASH_KEY = "openwisp_template_hash"
     _RESOURCE_DESCRIPTION = "OpenWISP Monitoring Elasticsearch data stream data"
     _INDEXED_FIELD_PATHS = {
         "keyword": "indexed_fields.keyword",
@@ -464,7 +467,7 @@ class DatabaseClient(BaseTimeseriesClient):
 
     def _build_index_template_body(self, retention_policy=None) -> dict[str, Any]:
         stream_name = self._get_stream_name(retention_policy)
-        return {
+        body = {
             "index_patterns": [stream_name],
             "data_stream": {},
             "priority": self._OPENWISP_INDEX_TEMPLATE_PRIORITY,
@@ -527,6 +530,12 @@ class DatabaseClient(BaseTimeseriesClient):
             },
             "_meta": self._build_resource_metadata(),
         }
+        # Elasticsearch may normalize the stored template, but returns _meta
+        # unchanged, so this hash reliably detects template changes in code.
+        body["_meta"][self._TEMPLATE_HASH_KEY] = hashlib.sha256(
+            json.dumps(body, sort_keys=True).encode()
+        ).hexdigest()
+        return body
 
     def _put_index_template(self, retention_policy=None) -> None:
         name = self._get_template_name(retention_policy)
@@ -542,15 +551,115 @@ class DatabaseClient(BaseTimeseriesClient):
             raise
         return True
 
+    def _lifecycle_policy_exists_and_matches(
+        self, policy_name: str, target_policy: Mapping[str, Any]
+    ) -> bool:
+        try:
+            response = self.db.ilm.get_lifecycle(name=policy_name)
+        except Exception as exception:
+            if self._is_not_found(exception):
+                return False
+            raise
+        response = self._response_body(response)
+        if not isinstance(response, Mapping):
+            return False
+        policy_item = response.get(policy_name)
+        if not isinstance(policy_item, Mapping):
+            return False
+        existing = policy_item.get("policy", {})
+        if not isinstance(existing, Mapping) or not self._is_own_resource(existing):
+            return False
+        target_phases = target_policy.get("phases", {})
+        existing_phases = existing.get("phases", {})
+        if not isinstance(existing_phases, Mapping):
+            return False
+        target_hot = target_phases.get("hot", {}).get("actions", {}).get("rollover", {})
+        existing_hot = (
+            existing_phases.get("hot", {}).get("actions", {}).get("rollover", {})
+        )
+        if not isinstance(existing_hot, Mapping):
+            return False
+        target_max_age = (
+            self._duration_to_seconds(target_hot.get("max_age"))
+            if "max_age" in target_hot
+            else None
+        )
+        existing_max_age = (
+            self._duration_to_seconds(existing_hot.get("max_age"))
+            if "max_age" in existing_hot
+            else None
+        )
+        if target_max_age != existing_max_age:
+            return False
+        if target_hot.get("max_primary_shard_size") != existing_hot.get(
+            "max_primary_shard_size"
+        ):
+            return False
+        target_delete = target_phases.get("delete")
+        existing_delete = existing_phases.get("delete")
+        if (target_delete is None) != (existing_delete is None):
+            return False
+        if target_delete is not None:
+            if not isinstance(existing_delete, Mapping):
+                return False
+            target_min_age = self._duration_to_seconds(target_delete.get("min_age"))
+            existing_min_age = self._duration_to_seconds(existing_delete.get("min_age"))
+            if target_min_age != existing_min_age:
+                return False
+        return True
+
+    def _index_template_exists_and_matches(
+        self, template_name: str, retention_policy=None
+    ) -> bool:
+        try:
+            response = self.db.indices.get_index_template(name=template_name)
+        except Exception as exception:
+            if self._is_not_found(exception):
+                return False
+            raise
+        response = self._response_body(response)
+        if not isinstance(response, Mapping):
+            return False
+        templates = response.get("index_templates", [])
+        if not isinstance(templates, list) or not templates:
+            return False
+        template_obj = templates[0].get("index_template", {})
+        if not isinstance(template_obj, Mapping) or not self._is_own_resource(
+            template_obj
+        ):
+            return False
+        expected_ilm = self._get_policy_name(retention_policy)
+        settings_dict = template_obj.get("template", {}).get("settings", {})
+        actual_ilm = (
+            settings_dict.get("index", {}).get("lifecycle", {}).get("name")
+            if isinstance(settings_dict.get("index"), Mapping)
+            else settings_dict.get("index.lifecycle.name")
+        )
+        if actual_ilm != expected_ilm:
+            return False
+        expected_hash = self._build_index_template_body(retention_policy)["_meta"][
+            self._TEMPLATE_HASH_KEY
+        ]
+        return template_obj["_meta"].get(self._TEMPLATE_HASH_KEY) == expected_hash
+
     def _ensure_data_stream_resources(
         self, retention_policy=None, duration: str | None = None
     ) -> None:
+        if duration is None and retention_policy in (None, "autogen"):
+            try:
+                from openwisp_monitoring.device.settings import DEFAULT_RETENTION_POLICY
+
+                duration = DEFAULT_RETENTION_POLICY
+            except Exception:
+                pass
         stream_name = self._get_stream_name(retention_policy)
-        self._put_lifecycle_policy(
-            self._get_policy_name(retention_policy),
-            self._build_lifecycle_policy(duration),
-        )
-        self._put_index_template(retention_policy)
+        policy_name = self._get_policy_name(retention_policy)
+        target_policy = self._build_lifecycle_policy(duration)
+        if not self._lifecycle_policy_exists_and_matches(policy_name, target_policy):
+            self._put_lifecycle_policy(policy_name, target_policy)
+        template_name = self._get_template_name(retention_policy)
+        if not self._index_template_exists_and_matches(template_name, retention_policy):
+            self._put_index_template(retention_policy)
         if not self._data_stream_exists(stream_name):
             try:
                 self.db.indices.create_data_stream(name=stream_name)
@@ -808,6 +917,7 @@ class DatabaseClient(BaseTimeseriesClient):
         raise TimeseriesWriteException from exception
 
     def write(self, name: str, values: TimeseriesFields, **kwargs: Any) -> None:
+        self.ensure_synced()
         self._check_database_kwarg(kwargs.get("database"))
         retention_policy = kwargs.get("retention_policy")
         document = self._build_document(name, values, **kwargs)
@@ -825,6 +935,7 @@ class DatabaseClient(BaseTimeseriesClient):
             self._handle_write_exception(exception)
 
     def batch_write(self, metric_data: Sequence[BatchWritePayload]) -> None:
+        self.ensure_synced()
         actions = []
         checked_databases = set()
         for data in metric_data:
@@ -880,6 +991,7 @@ class DatabaseClient(BaseTimeseriesClient):
     def query(
         self, query, precision: str | None = None, **kwargs: Any
     ) -> QueryResultSet:
+        self.ensure_synced()
         index, query = self._prepare_search_query(query, kwargs.get("index"))
         try:
             response = self.db.search(index=index, body=query)
@@ -1215,6 +1327,7 @@ class DatabaseClient(BaseTimeseriesClient):
         tags: TimeseriesTags | None,
         **kwargs: Any,
     ) -> list[TimeseriesPoint]:
+        self.ensure_synced()
         distinct_fields = kwargs.get("distinct_fields", [])
         count_fields = kwargs.get("count_fields", [])
         where = kwargs.get("where", [])

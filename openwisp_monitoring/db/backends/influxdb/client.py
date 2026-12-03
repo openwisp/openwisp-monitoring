@@ -181,6 +181,7 @@ class DatabaseClient(BaseTimeseriesClient):
 
     @retry
     def query(self, query, precision=None, **kwargs):
+        self.ensure_synced()
         database = kwargs.get("database") or self.db_name
         return self.db.query(
             query,
@@ -239,6 +240,7 @@ class DatabaseClient(BaseTimeseriesClient):
         return timestamp
 
     def write(self, name, values, **kwargs):
+        self.ensure_synced()
         timestamp = self._get_timestamp(timestamp=kwargs.get("timestamp"))
         point = {
             "measurement": name,
@@ -253,6 +255,7 @@ class DatabaseClient(BaseTimeseriesClient):
         )
 
     def batch_write(self, metric_data):
+        self.ensure_synced()
         data_points = {}
         for data in metric_data:
             org = data.get("database") or self.db_name
@@ -279,6 +282,7 @@ class DatabaseClient(BaseTimeseriesClient):
                 )
 
     def read(self, key, fields, tags, **kwargs):
+        self.ensure_synced()
         extra_fields = kwargs.get("extra_fields")
         since = kwargs.get("since")
         order = kwargs.get("order")

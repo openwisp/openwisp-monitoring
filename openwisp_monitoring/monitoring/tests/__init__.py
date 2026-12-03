@@ -56,10 +56,10 @@ class RequireTimeseriesBackendMixin:
 
     @classmethod
     def _require_timeseries_backend(cls):
-        if (
-            os.environ.get("TIMESERIES_BACKEND", cls.default_backend)
-            != cls.expected_backend
-        ):
+        active_backend = timeseries_db.backend_name or os.environ.get(
+            "TIMESERIES_BACKEND", cls.default_backend
+        )
+        if active_backend != cls.expected_backend:
             raise SkipTest(
                 f'Set TIMESERIES_BACKEND="{cls.expected_backend}" to run these tests.'
             )
