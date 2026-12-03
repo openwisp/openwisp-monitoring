@@ -57,10 +57,11 @@ def get_metric_cache_key(*args, **kwargs):
     cache_key.append("content_type_id={}".format(content_type_id))
     for key in ["object_id", "configuration"]:
         cache_key.append("{}={}".format(key, kwargs.get(key)))
-    main_tags = json.dumps(
-        kwargs.get("main_tags") or {}, sort_keys=True, cls=DjangoJSONEncoder
-    )
-    cache_key.append("main_tags={}".format(main_tags))
+    if "main_tags" in kwargs:
+        main_tags = json.dumps(
+            kwargs["main_tags"], sort_keys=True, cls=DjangoJSONEncoder
+        )
+        cache_key.append("main_tags={}".format(main_tags))
     cache_key = ",".join(cache_key)
     return cache_key
 
@@ -185,7 +186,7 @@ class AbstractMetric(TimeStampedEditableModel):
             created = False
             if "extra_tags" in kwargs and extra_tags != metric.extra_tags:
                 metric.extra_tags = extra_tags
-                metric.save()
+                metric.save(update_fields=["extra_tags", "modified"])
         except cls.DoesNotExist:
             try:
                 metric = cls(**kwargs)
@@ -210,16 +211,15 @@ class AbstractMetric(TimeStampedEditableModel):
     def invalidate_cache(cls, instance, *args, **kwargs):
         if kwargs.get("created", False):
             return
-        cls._get_metric.invalidate(
-            **{
-                "name": instance.name,
-                "key": instance.key,
-                "content_type_id": instance.content_type_id,
-                "object_id": instance.object_id,
-                "configuration": instance.configuration,
-                "main_tags": instance.main_tags,
-            }
-        )
+        lookup = {
+            "name": instance.name,
+            "key": instance.key,
+            "content_type_id": instance.content_type_id,
+            "object_id": instance.object_id,
+            "configuration": instance.configuration,
+        }
+        cls._get_metric.invalidate(**lookup)
+        cls._get_metric.invalidate(**lookup, main_tags=instance.main_tags)
 
     @property
     def codename(self):

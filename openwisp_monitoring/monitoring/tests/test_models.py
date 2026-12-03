@@ -204,6 +204,43 @@ class TestModels(TestMonitoringMixin, TestCase):
                 self.assertTrue(created)
                 metric.delete()
 
+    def test_get_or_create_omitted_and_empty_main_tags(self):
+        options = dict(name="lan", key="lan", configuration="test_metric")
+        with self.subTest("unfiltered lookup cached first"):
+            first, _ = Metric._get_or_create(**options, main_tags={"ifname": "wlan0"})
+            Metric._get_or_create(**options)
+            second, created = Metric._get_or_create(
+                **options, main_tags={}, extra_tags={"organization_id": "new"}
+            )
+            self.assertTrue(created)
+            self.assertNotEqual(first.pk, second.pk)
+            first.refresh_from_db()
+            self.assertNotIn("organization_id", first.extra_tags)
+
+        with self.subTest("empty tags lookup cached first"):
+            options = dict(name="wan", key="wan", configuration="test_metric")
+            Metric._get_or_create(**options, main_tags={"ifname": "wlan0"})
+            Metric._get_or_create(**options, main_tags={})
+            Metric._get_or_create(**options, main_tags={})
+            with self.assertRaises(Metric.MultipleObjectsReturned):
+                Metric._get_or_create(**options)
+
+    def test_tag_update_preserves_intervening_health_change(self):
+        options = dict(name="lan", key="lan", configuration="test_metric")
+        metric, _ = Metric._get_or_create(**options, extra_tags={"location_id": "old"})
+        Metric._get_or_create(**options, extra_tags={"location_id": "old"})
+        original_save = Metric.save
+
+        def concurrent_save(instance, *args, **kwargs):
+            Metric.objects.filter(pk=instance.pk).update(is_healthy=False)
+            return original_save(instance, *args, **kwargs)
+
+        with patch.object(Metric, "save", concurrent_save):
+            Metric._get_or_create(**options, extra_tags={"location_id": "new"})
+        metric.refresh_from_db()
+        self.assertIs(metric.is_healthy, False)
+        self.assertEqual(metric.extra_tags, {"location_id": "new"})
+
     def test_get_or_create_integrity_error(self):
         with patch.object(
             Metric.objects,
