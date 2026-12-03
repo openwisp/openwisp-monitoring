@@ -176,9 +176,8 @@ class AbstractMetric(TimeStampedEditableModel):
             extra_tags = lookup_kwargs.pop("extra_tags", {})
             metric = cls._get_metric(**lookup_kwargs)
             created = False
-            if extra_tags != metric.extra_tags:
-                metric.extra_tags.update(kwargs["extra_tags"])
-                metric.extra_tags = cls._sort_dict(metric.extra_tags)
+            if "extra_tags" in kwargs and extra_tags != metric.extra_tags:
+                metric.extra_tags = extra_tags
                 metric.save()
         except cls.DoesNotExist:
             try:

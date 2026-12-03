@@ -146,6 +146,30 @@ class TestModels(TestMonitoringMixin, TestCase):
         self.assertEqual(m2.name, m.name)
         self.assertFalse(created)
 
+    def test_get_or_create_replaces_extra_tags(self):
+        options = dict(name="lan", configuration="test_metric")
+        Metric._get_or_create(**options, extra_tags={"a": "1", "b": "2"})
+        cases = (
+            ({"a": "1"}, {"a": "1"}),
+            ({"a": "3", "c": "4"}, {"a": "3", "c": "4"}),
+            ({}, {}),
+        )
+        for extra_tags, expected in cases:
+            with self.subTest(extra_tags=extra_tags):
+                metric, created = Metric._get_or_create(
+                    **options, extra_tags=extra_tags
+                )
+                self.assertFalse(created)
+                self.assertEqual(metric.extra_tags, expected)
+                metric.refresh_from_db()
+                self.assertEqual(metric.extra_tags, expected)
+
+        with self.subTest("extra_tags not passed"):
+            Metric._get_or_create(**options, extra_tags={"a": "1"})
+            metric, _ = Metric._get_or_create(**options)
+            metric.refresh_from_db()
+            self.assertEqual(metric.extra_tags, {"a": "1"})
+
     def test_get_or_create_integrity_error(self):
         with patch.object(
             Metric.objects,
