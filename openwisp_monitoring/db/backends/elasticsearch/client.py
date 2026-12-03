@@ -606,6 +606,17 @@ class DatabaseClient(BaseTimeseriesClient):
             existing_min_age = self._duration_to_seconds(existing_delete.get("min_age"))
             if target_min_age != existing_min_age:
                 return False
+            target_delete_actions = target_delete.get("actions", {})
+            existing_delete_actions = existing_delete.get("actions", {})
+            if not isinstance(target_delete_actions, Mapping) or not isinstance(
+                existing_delete_actions, Mapping
+            ):
+                return False
+            if (
+                "delete" not in existing_delete_actions
+                or existing_delete_actions != target_delete_actions
+            ):
+                return False
         return True
 
     def _index_template_exists_and_matches(
@@ -917,7 +928,7 @@ class DatabaseClient(BaseTimeseriesClient):
         raise TimeseriesWriteException from exception
 
     def write(self, name: str, values: TimeseriesFields, **kwargs: Any) -> None:
-        self.ensure_synced()
+        self.ensure_synced_for_write()
         self._check_database_kwarg(kwargs.get("database"))
         retention_policy = kwargs.get("retention_policy")
         document = self._build_document(name, values, **kwargs)
@@ -935,7 +946,7 @@ class DatabaseClient(BaseTimeseriesClient):
             self._handle_write_exception(exception)
 
     def batch_write(self, metric_data: Sequence[BatchWritePayload]) -> None:
-        self.ensure_synced()
+        self.ensure_synced_for_write()
         actions = []
         checked_databases = set()
         for data in metric_data:
@@ -987,11 +998,16 @@ class DatabaseClient(BaseTimeseriesClient):
                 query.pop(key)
         return index, query
 
-    @retry
     def query(
         self, query, precision: str | None = None, **kwargs: Any
     ) -> QueryResultSet:
         self.ensure_synced()
+        return self._query(query, precision=precision, **kwargs)
+
+    @retry
+    def _query(
+        self, query, precision: str | None = None, **kwargs: Any
+    ) -> QueryResultSet:
         index, query = self._prepare_search_query(query, kwargs.get("index"))
         try:
             response = self.db.search(index=index, body=query)

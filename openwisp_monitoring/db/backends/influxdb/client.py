@@ -179,9 +179,12 @@ class DatabaseClient(BaseTimeseriesClient):
         elif exists and duration_changed:
             self.db.alter_retention_policy(name=name, duration=duration)
 
-    @retry
     def query(self, query, precision=None, **kwargs):
         self.ensure_synced()
+        return self._query(query, precision=precision, **kwargs)
+
+    @retry
+    def _query(self, query, precision=None, **kwargs):
         database = kwargs.get("database") or self.db_name
         return self.db.query(
             query,
@@ -240,7 +243,7 @@ class DatabaseClient(BaseTimeseriesClient):
         return timestamp
 
     def write(self, name, values, **kwargs):
-        self.ensure_synced()
+        self.ensure_synced_for_write()
         timestamp = self._get_timestamp(timestamp=kwargs.get("timestamp"))
         point = {
             "measurement": name,
@@ -255,7 +258,7 @@ class DatabaseClient(BaseTimeseriesClient):
         )
 
     def batch_write(self, metric_data):
-        self.ensure_synced()
+        self.ensure_synced_for_write()
         data_points = {}
         for data in metric_data:
             org = data.get("database") or self.db_name

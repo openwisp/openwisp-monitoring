@@ -496,8 +496,37 @@ class TestDatabaseClient(RequireTimeseriesBackendMixin, TestMonitoringMixin, Tes
                 pass
             self.assertEqual(mocked_logger.call_count, max_retries)
             mocked_logger.assert_called_with(
-                'Error while executing method "query":\nServer error\nAttempt '
+                'Error while executing method "_query":\nServer error\nAttempt '
                 f"{max_retries} out of {max_retries}.\n"
+            )
+
+    def test_query_syncs_once_and_retries_query(self):
+        with patch(
+            "openwisp_monitoring.monitoring.utils.sync_timeseries_database",
+            side_effect=RuntimeError("sync failed"),
+        ) as mock_sync:
+            with self.assertRaisesMessage(RuntimeError, "sync failed"):
+                timeseries_db.query("SELECT value FROM test_measurement")
+            mock_sync.assert_called_once_with()
+
+        with patch(
+            "openwisp_monitoring.monitoring.utils.sync_timeseries_database"
+        ) as mock_sync:
+            with patch.object(
+                InfluxDBClient,
+                "query",
+                side_effect=InfluxDBServerError("query failed"),
+            ) as mock_query:
+                with patch("openwisp_monitoring.utils.sleep"):
+                    with patch("logging.Logger.info"):
+                        with self.assertRaisesMessage(
+                            InfluxDBServerError, "query failed"
+                        ):
+                            timeseries_db.query("SELECT value FROM test_measurement")
+            mock_sync.assert_called_once_with()
+            self.assertEqual(
+                mock_query.call_count,
+                MONITORING_TIMESERIES_RETRY_OPTIONS["max_retries"],
             )
 
 

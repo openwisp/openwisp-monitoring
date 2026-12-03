@@ -1,3 +1,4 @@
+import logging
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -6,6 +7,10 @@ from typing import Any, TypedDict
 
 from django.core.exceptions import ImproperlyConfigured
 from django.db import DatabaseError
+
+from ..exceptions import TimeseriesWriteException
+
+logger = logging.getLogger(__name__)
 
 TimeseriesFields = Mapping[str, Any]
 TimeseriesTags = Mapping[str, Any]
@@ -111,6 +116,13 @@ class BaseTimeseriesClient(ABC):
         from openwisp_monitoring.monitoring.utils import sync_timeseries_database
 
         sync_timeseries_database()
+
+    def ensure_synced_for_write(self) -> None:
+        try:
+            self.ensure_synced()
+        except Exception as exception:
+            logger.warning("Error synchronizing time series database: %s", exception)
+            raise TimeseriesWriteException from exception
 
     def validate_chart_config(self, chart_config: Mapping[str, Any]) -> None:
         pass

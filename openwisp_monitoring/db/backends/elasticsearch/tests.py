@@ -613,7 +613,10 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
                                 }
                             }
                         },
-                        "delete": {"min_age": "86400s"},
+                        "delete": {
+                            "min_age": "1d",
+                            "actions": {"delete": {}},
+                        },
                     },
                 }
             }
@@ -632,6 +635,49 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
         mock_db.ilm.put_lifecycle.assert_not_called()
         mock_db.indices.put_index_template.assert_not_called()
         mock_db.indices.create_data_stream.assert_not_called()
+
+    @patch.object(DatabaseClient, "_data_stream_exists", return_value=True)
+    def test_ensure_data_stream_resources_requires_delete_action(self, mock_exists):
+        cases = (
+            ("empty actions", {}, True),
+            ("equivalent duration", {"delete": {}}, False),
+        )
+        for name, actions, should_update in cases:
+            with self.subTest(name=name):
+                mock_db = self._mock_db()
+                mock_db.ilm.get_lifecycle.return_value = {
+                    "openwisp2-short-ilm": {
+                        "policy": {
+                            "_meta": _resource_metadata(),
+                            "phases": {
+                                "hot": {
+                                    "actions": {
+                                        "rollover": {
+                                            "max_age": "1d",
+                                            "max_primary_shard_size": "50gb",
+                                        }
+                                    }
+                                },
+                                "delete": {"min_age": "1d", "actions": actions},
+                            },
+                        }
+                    }
+                }
+                mock_db.indices.get_index_template.return_value = {
+                    "index_templates": [
+                        {
+                            "name": "openwisp2-short-template",
+                            "index_template": self.timeseries_db._build_index_template_body(
+                                SHORT_RP
+                            ),
+                        }
+                    ]
+                }
+                self.timeseries_db._ensure_data_stream_resources(SHORT_RP, "24h0m0s")
+                if should_update:
+                    mock_db.ilm.put_lifecycle.assert_called_once()
+                else:
+                    mock_db.ilm.put_lifecycle.assert_not_called()
 
     @patch.object(DatabaseClient, "_data_stream_exists", return_value=True)
     @patch.object(
@@ -680,7 +726,10 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
                                 }
                             }
                         },
-                        "delete": {"min_age": "86400s"},
+                        "delete": {
+                            "min_age": "1d",
+                            "actions": {"delete": {}},
+                        },
                     },
                 }
             }
@@ -1219,6 +1268,33 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
             body={"query": {"match_all": {}}},
         )
 
+    def test_query_syncs_once_and_retries_search(self):
+        mock_db = self._mock_db()
+        mock_db.search.side_effect = RuntimeError("search failed")
+        with patch(
+            "openwisp_monitoring.monitoring.utils.sync_timeseries_database",
+            side_effect=RuntimeError("sync failed"),
+        ) as mock_sync:
+            with self.assertRaisesMessage(RuntimeError, "sync failed"):
+                self.timeseries_db.query({"query": {"match_all": {}}})
+            mock_sync.assert_called_once_with()
+        mock_db.search.assert_not_called()
+
+        with patch(
+            "openwisp_monitoring.monitoring.utils.sync_timeseries_database"
+        ) as mock_sync:
+            with patch("openwisp_monitoring.utils.sleep"):
+                with patch(
+                    "openwisp_monitoring.db.backends.elasticsearch.client.logger.warning"
+                ):
+                    with self.assertRaisesMessage(RuntimeError, "search failed"):
+                        self.timeseries_db.query({"query": {"match_all": {}}})
+            mock_sync.assert_called_once_with()
+        self.assertEqual(
+            mock_db.search.call_count,
+            MONITORING_TIMESERIES_RETRY_OPTIONS["max_retries"],
+        )
+
     @patch("openwisp_monitoring.db.backends.elasticsearch.client.logger.warning")
     def test_query_handles_invalid_input_and_search_errors(self, mocked_warning):
         mock_db = self._mock_db()
@@ -1229,14 +1305,14 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
             self.timeseries_db._prepare_search_query("invalid")
 
         mock_db.search.side_effect = _api_error(404, {"error": "missing"})
-        result = self.timeseries_db.query.__wrapped__(
+        result = self.timeseries_db._query.__wrapped__(
             self.timeseries_db, {"query": {"match_all": {}}}
         )
         self.assertEqual(list(result), [])
 
         mock_db.search.side_effect = RuntimeError("search failed")
         with self.assertRaisesMessage(RuntimeError, "search failed"):
-            self.timeseries_db.query.__wrapped__(
+            self.timeseries_db._query.__wrapped__(
                 self.timeseries_db, {"query": {"match_all": {}}}
             )
         mocked_warning.assert_called_once()

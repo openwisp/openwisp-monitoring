@@ -5,6 +5,7 @@ from django.test import TestCase, tag
 from requests.exceptions import ConnectionError
 
 from openwisp_monitoring.db import timeseries_db
+from openwisp_monitoring.db.exceptions import TimeseriesWriteException
 from openwisp_monitoring.monitoring.apps import post_migrate_sync_timeseries
 from openwisp_monitoring.monitoring.utils import sync_timeseries_database
 from openwisp_monitoring.settings import MONITORING_TIMESERIES_RETRY_OPTIONS
@@ -33,6 +34,14 @@ class TestDatabaseRetryMixin(RequireTimeseriesBackendMixin, TestCase):
 
 
 class TestSyncTimeseriesDatabase(TestCase):
+    @patch.object(timeseries_db, "ensure_synced", side_effect=ConnectionError)
+    def test_ensure_synced_for_write_wraps_sync_failure(self, mock_ensure_synced):
+        with self.assertLogs("openwisp_monitoring.db.backends.base", level="WARNING"):
+            with self.assertRaises(TimeseriesWriteException) as context:
+                timeseries_db.ensure_synced_for_write()
+        mock_ensure_synced.assert_called_once()
+        self.assertIsInstance(context.exception.__cause__, ConnectionError)
+
     @patch("openwisp_monitoring.db.timeseries_db.create_database")
     @patch("openwisp_monitoring.device.utils.manage_default_retention_policy")
     @patch("openwisp_monitoring.device.utils.manage_short_retention_policy")
