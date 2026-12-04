@@ -282,7 +282,20 @@ Example:
                 "unit: {window}{window_timezone})}}))"
             )
         },
+        "summary_query": {
+            "influxdb2": (
+                'from(bucket: "{bucket}")'
+                " |> range(start: {time_start}{end_range})"
+                ' |> filter(fn: (r) => r._measurement == "{key}")'
+                ' |> filter(fn: (r) => r._field == "{field_name}")'
+                " |> mean()"
+            )
+        },
     }
+
+Custom InfluxDB2 chart queries using ``aggregateWindow()`` or ``window()``
+must define a ``summary_query`` that aggregates the full requested time
+range. Otherwise, registering the chart raises ``ImproperlyConfigured``.
 
 ``unregister_chart``
 ~~~~~~~~~~~~~~~~~~~~

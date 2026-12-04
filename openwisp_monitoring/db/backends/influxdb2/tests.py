@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
@@ -67,6 +68,7 @@ class TestInfluxDb2Client(RequireTimeseriesBackendMixin, TestCase):
         super().setUp()
         # Avoid leaking cached API handles or patches from one test to another.
         self.timeseries_db = DatabaseClient().attach_queries(timeseries_db.queries)
+        self.addCleanup(self.timeseries_db.close)
 
     def test_backend_name(self):
         self.assertEqual(self.timeseries_db.backend_name, "influxdb2")
@@ -599,6 +601,22 @@ class TestInfluxDb2Client(RequireTimeseriesBackendMixin, TestCase):
                     self.timeseries_db.query('from(bucket: "openwisp2")')
         mocked_warning.assert_not_called()
 
+    def test_query_retries_api_once_after_sync(self):
+        with patch.object(self.timeseries_db, "ensure_synced") as mocked_sync:
+            with patch.object(self.timeseries_db, "_query_api") as mocked_query_api:
+                mocked_query_api.query.side_effect = [RuntimeError("retry"), []]
+                with patch(
+                    "openwisp_monitoring.utils.MONITORING_TIMESERIES_RETRY_OPTIONS",
+                    {"max_retries": 2, "delay": 0},
+                ):
+                    with patch("openwisp_monitoring.utils.sleep"):
+                        self.assertEqual(
+                            list(self.timeseries_db.query("from(bucket: 'test')")),
+                            [],
+                        )
+        mocked_sync.assert_called_once()
+        self.assertEqual(mocked_query_api.query.call_count, 2)
+
     def test_query_result_set_iter_does_not_duplicate_points(self):
         points = [
             {
@@ -683,6 +701,65 @@ class TestInfluxDb2Client(RequireTimeseriesBackendMixin, TestCase):
         )
         flux_query = mock_query.call_args[0][0]
         self.assertIn('r._field == "usage" and r._value >= 80', flux_query)
+
+    def test_read_applies_limit_in_flux_when_where_filter_is_server_side(self):
+        with patch.object(self.timeseries_db, "ensure_synced"):
+            with patch.object(
+                DatabaseClient, "query", return_value=QueryResultSet([])
+            ) as mock_query:
+                self.timeseries_db.read("cpu", ["usage"], {}, limit=1)
+        flux_query = mock_query.call_args.args[0]
+        self.assertIn("|> limit(n: 1)", flux_query)
+
+    def test_read_does_not_apply_flux_limit_before_post_read_filter(self):
+        with patch.object(self.timeseries_db, "ensure_synced"):
+            with patch.object(
+                DatabaseClient, "query", return_value=QueryResultSet([])
+            ) as mock_query:
+                self.timeseries_db.read(
+                    "cpu", "*", {}, where=[("usage", ">", 10)], limit=1
+                )
+        flux_query = mock_query.call_args.args[0]
+        self.assertNotIn("|> limit(n:", flux_query)
+
+    def test_read_sorts_sparse_series_before_applying_limit(self):
+        older = datetime(2024, 3, 25, 12, tzinfo=timezone.utc)
+        newest = datetime(2024, 3, 25, 14, tzinfo=timezone.utc)
+        points = [
+            {
+                "_measurement": "cpu",
+                "_field": "usage",
+                "_value": 10,
+                "time": 1711368000,
+                "__raw_time": older,
+                "host": "router-a",
+            },
+            {
+                "_measurement": "cpu",
+                "_field": "usage",
+                "_value": 20,
+                "time": 1711375200,
+                "__raw_time": newest,
+                "host": "router-a",
+            },
+            {
+                "_measurement": "cpu",
+                "_field": "load",
+                "_value": 5,
+                "time": 1711368000,
+                "__raw_time": older,
+                "host": "router-b",
+            },
+        ]
+        with patch.object(self.timeseries_db, "ensure_synced"):
+            with patch.object(
+                DatabaseClient, "query", return_value=QueryResultSet(points)
+            ):
+                result = self.timeseries_db.read(
+                    "cpu", ["usage", "load"], {}, order="-time", limit=1
+                )
+        self.assertEqual(result[0]["time"], 1711375200)
+        self.assertEqual(result[0]["host"], "router-a")
 
     @patch.object(DatabaseClient, "query", return_value=QueryResultSet([]))
     def test_read_supports_wildcard_fields(self, mock_query):
@@ -866,16 +943,33 @@ class TestInfluxDb2Client(RequireTimeseriesBackendMixin, TestCase):
                 )
             )
         )
-        start, stop, window = self.timeseries_db._get_access_tech_window_range(
-            query_template.format(
-                start="2024-03-25T12:00:00",
-                stop="2024-03-25T13:00:00",
-                window="10m",
+        start, stop, window, window_timezone = (
+            self.timeseries_db._get_access_tech_window_range(
+                query_template.format(
+                    start="2024-03-25T12:00:00",
+                    stop="2024-03-25T13:00:00",
+                    window="10m",
+                )
             )
         )
         self.assertEqual(start.tzinfo, timezone.utc)
         self.assertEqual(stop.tzinfo, timezone.utc)
         self.assertEqual(window, 600)
+        self.assertEqual(window_timezone, timezone.utc)
+
+    def test_backfill_access_tech_windows_uses_query_timezone(self):
+        query = (
+            'r._field == "access_tech" '
+            '|> range(start: time(v: "2024-03-24T18:30:00Z"), '
+            'stop: time(v: "2024-03-26T18:30:00Z")) '
+            '|> window(every: 1d, location: timezone.location(name: "Asia/Kolkata"))'
+        )
+        points = self.timeseries_db._backfill_access_tech_windows([], query)
+        expected = [
+            int(datetime(2024, 3, day, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp())
+            for day in (25, 26)
+        ]
+        self.assertEqual([point["time"] for point in points], expected)
 
     @patch.object(DatabaseClient, "query", return_value=QueryResultSet([]))
     def test_read_escapes_mixed_flux_string_edge_cases(self, mock_query):
@@ -915,6 +1009,20 @@ class TestInfluxDb2Client(RequireTimeseriesBackendMixin, TestCase):
             f"and r._value == {self.timeseries_db._format_flux_string(where_value)}",
             flux_query,
         )
+
+    def test_http_write_does_not_build_udp_payload(self):
+        with patch.object(self.timeseries_db, "use_udp", False):
+            with patch.object(self.timeseries_db, "ensure_synced_for_write"):
+                with patch(
+                    "openwisp_monitoring.db.backends.influxdb2.client.make_lines"
+                ) as mocked_make_lines:
+                    with patch.object(self.timeseries_db, "_write_api") as write_api:
+                        self.timeseries_db._write(
+                            bucket="openwisp2",
+                            points={"measurement": "cpu", "fields": {"usage": 1}},
+                        )
+        mocked_make_lines.assert_not_called()
+        write_api.write.assert_called_once()
 
     @patch.object(DatabaseClient, "query", return_value=QueryResultSet([]))
     def test_read_uses_retention_policy_bucket(self, mock_query):

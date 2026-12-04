@@ -151,10 +151,6 @@ chart_query = {
     },
 }
 
-summary_query = {
-    key: {"elasticsearch": value["elasticsearch"].resolve()}
-    for key, value in chart_query.items()
-}
 default_chart_query = ElasticsearchQuery(
     {
         "__openwisp_query_type": "raw_chart",
@@ -162,4 +158,5 @@ default_chart_query = ElasticsearchQuery(
         "field": "{field_name}",
     }
 )
+# The client builds this query itself; this value satisfies the bundle contract.
 device_data_query = "elasticsearch-device-data-query"

@@ -29,7 +29,6 @@ from openwisp_monitoring.db.backends.elasticsearch.client import (
 from openwisp_monitoring.db.backends.elasticsearch.queries import (
     ElasticsearchQuery,
     chart_query,
-    summary_query,
 )
 from openwisp_monitoring.device import tasks as device_tasks
 from openwisp_monitoring.device.tests import TestDeviceMonitoringMixin
@@ -2113,15 +2112,9 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
 
     def test_query_bundle_matches_backend_contract(self):
         self.timeseries_db.queries.validate(self.timeseries_db.backend_name)
-        self.assertEqual(set(chart_query.keys()), set(summary_query.keys()))
+        self.assertIsNone(self.timeseries_db.queries.summary_query)
         for key, config in self.timeseries_db.queries.chart_query.items():
             self.assertIn("elasticsearch", config)
-            self.assertEqual(
-                summary_query[key]["elasticsearch"], config["elasticsearch"]
-            )
-            self.assertIsNot(
-                summary_query[key]["elasticsearch"], config["elasticsearch"]
-            )
 
     @patch.object(
         ElasticsearchQuery,

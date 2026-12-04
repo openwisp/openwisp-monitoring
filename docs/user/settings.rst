@@ -98,7 +98,8 @@ The following table describes the keys available in the
 ``NAME``     Name of the timeseries database
 ``URL``      Connection URL supported by the ``influxdb2`` and
              ``elasticsearch`` backends; required when ``HOST`` and
-             ``PORT`` are not configured
+             ``PORT`` are not configured, except that Elasticsearch can
+             use ``CLOUD_ID`` instead of ``URL``, ``HOST`` and ``PORT``
 ``HOST``     IP address/hostname of machine where the timeseries database
              is running
 ``PORT``     Port for connecting to the timeseries database

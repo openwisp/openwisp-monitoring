@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured, ValidationError
@@ -650,9 +650,12 @@ class DatabaseClient(BaseTimeseriesClient):
 
     def _write(self, bucket, points, retention_policy=None):
         """Write over UDP when payload size allows, otherwise use HTTP."""
-        udp_points = points if isinstance(points, list) else [points]
-        payload = make_lines({"points": udp_points}).rstrip("\n").encode()
-        use_http = not self.use_udp or len(payload) > 65000
+        payload = None
+        use_http = not self.use_udp
+        if not use_http:
+            udp_points = points if isinstance(points, list) else [points]
+            payload = make_lines({"points": udp_points}).rstrip("\n").encode()
+            use_http = len(payload) > 65000
         if use_http:
             self.ensure_synced_for_write()
         try:
@@ -774,13 +777,17 @@ class DatabaseClient(BaseTimeseriesClient):
                 retention_policy=retention_policy,
             )
 
+    @retry
+    def _query_tables(self, query):
+        return self._query_api.query(query, org=self.user)
+
     def query(
         self, query: str, precision: str | None = "s", **kwargs: Any
     ) -> QueryResultSet:
         """Execute a Flux query and return ResultSet-like object for backward compatibility."""
         self.ensure_synced()
         try:
-            tables = self._query_api.query(query, org=self.user)
+            tables = self._query_tables(query)
         except Exception as exception:
             logger.warning(f"Error querying InfluxDB2: {exception}")
             raise
@@ -934,6 +941,8 @@ class DatabaseClient(BaseTimeseriesClient):
         else:
             flux_query += ' |> sort(columns: ["_time"])'
         limit = kwargs.get("limit")
+        if limit and not should_filter_where_after_read:
+            flux_query += f" |> limit(n: {int(limit)})"
         result = list(
             self.query(flux_query, precision=kwargs.get("precision", "s")).get_points()
         )
@@ -952,6 +961,10 @@ class DatabaseClient(BaseTimeseriesClient):
                 for point in result
             ]
             return points[: int(limit)] if limit else points
+        result.sort(
+            key=lambda point: point.get("__raw_time", point.get("time")),
+            reverse=order == "-time",
+        )
         points = self._normalize_read_points(result)
         if should_filter_where_after_read:
             points = self._filter_normalized_read_points(points, output_fields, where)
@@ -1054,9 +1067,16 @@ class DatabaseClient(BaseTimeseriesClient):
             start = start.replace(tzinfo=timezone.utc)
         if stop.tzinfo is None:
             stop = stop.replace(tzinfo=timezone.utc)
+        timezone_match = re.search(r'timezone\.location\(name:\s*"([^"]+)"\)', query)
+        window_timezone = timezone.utc
+        if timezone_match:
+            try:
+                window_timezone = ZoneInfo(timezone_match.group(1))
+            except (ZoneInfoNotFoundError, ValueError):
+                pass
         start = start.astimezone(timezone.utc)
         stop = stop.astimezone(timezone.utc)
-        return start, stop, window_seconds
+        return start, stop, window_seconds, window_timezone
 
     def _backfill_access_tech_windows(self, points, query):
         """
@@ -1068,15 +1088,25 @@ class DatabaseClient(BaseTimeseriesClient):
         window_range = self._get_access_tech_window_range(query)
         if not window_range:
             return points
-        start, stop, window_seconds = window_range
-        start_timestamp = int(start.timestamp())
-        first_bucket = start_timestamp - (start_timestamp % window_seconds)
-        stop_timestamp = int(stop.timestamp())
+        start, stop, window_seconds, window_timezone = window_range
+        epoch = datetime(1970, 1, 1)
+        local_start = start.astimezone(window_timezone).replace(tzinfo=None)
+        local_start_seconds = int((local_start - epoch).total_seconds())
+        first_bucket = epoch + timedelta(
+            seconds=local_start_seconds - (local_start_seconds % window_seconds)
+        )
         points_by_time = {point["time"]: point for point in points if "time" in point}
-        current = first_bucket
-        while current < stop_timestamp:
+        current_local = first_bucket
+        while True:
+            current = int(
+                current_local.replace(tzinfo=window_timezone)
+                .astimezone(timezone.utc)
+                .timestamp()
+            )
+            if current >= int(stop.timestamp()):
+                break
             points_by_time.setdefault(current, {"time": current, "access_tech": None})
-            current += window_seconds
+            current_local += timedelta(seconds=window_seconds)
         return [points_by_time[key] for key in sorted(points_by_time)]
 
     def _build_delete_predicate(

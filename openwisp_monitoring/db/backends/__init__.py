@@ -89,7 +89,5 @@ def load_backend_module(backend_name=None, module=None):
 backend_module = load_backend()
 timeseries_db = backend_module.DatabaseClient().attach_queries(backend_module.queries)
 
-if timeseries_db.backend_name == "influxdb2" and callable(
-    getattr(timeseries_db, "close", None)
-):
+if callable(getattr(timeseries_db, "close", None)):
     atexit.register(timeseries_db.close)
