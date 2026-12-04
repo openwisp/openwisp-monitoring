@@ -126,6 +126,22 @@ class TestDatabaseClient(RequireTimeseriesBackendMixin, TestMonitoringMixin, Tes
             precision="s",
         )
 
+    def test_read_preserves_regex_literals(self):
+        for operator in ("=~", "!~"):
+            with self.subTest(operator=operator):
+                with patch.object(timeseries_db, "ensure_synced"):
+                    with patch.object(timeseries_db, "query") as mocked_query:
+                        timeseries_db.read(
+                            "device_data",
+                            fields="data",
+                            tags={},
+                            where=[("status", operator, "/warn.*/")],
+                        )
+                mocked_query.assert_called_once_with(
+                    f"SELECT data FROM device_data WHERE status {operator} /warn.*/",
+                    precision="s",
+                )
+
     def test_write(self):
         timeseries_db.write("test_write", dict(value=2), database=self.TEST_DB)
         measurement = list(
@@ -272,6 +288,32 @@ class TestDatabaseClient(RequireTimeseriesBackendMixin, TestMonitoringMixin, Tes
             f"time = '{timestamp.isoformat(sep='T', timespec='microseconds')}' "
             f'AND "calling_station_id" = {expected_tag}',
         )
+
+    def test_delete_metric_data_formats_timestamp(self):
+        cases = (
+            (0, "0"),
+            (1000, "1000"),
+            ("2026-08-19T10:30:00", "'2026-08-19T10:30:00'"),
+        )
+        for timestamp, expected_time in cases:
+            with self.subTest(timestamp=timestamp):
+                with patch.object(timeseries_db, "query") as mocked_query:
+                    timeseries_db.delete_metric_data(
+                        key="radius_acc", timestamp=timestamp
+                    )
+                mocked_query.assert_called_once_with(
+                    f'DELETE FROM "radius_acc" WHERE time = {expected_time}'
+                )
+
+    def test_delete_point_uses_query_retry_boundary(self):
+        with patch.object(
+            timeseries_db, "query", side_effect=RuntimeError("query failed")
+        ) as mocked_query:
+            with patch("openwisp_monitoring.utils.sleep"):
+                with patch("openwisp_monitoring.utils.logger.info"):
+                    with self.assertRaisesMessage(RuntimeError, "query failed"):
+                        timeseries_db.delete_metric_data(key="radius_acc", timestamp=0)
+        mocked_query.assert_called_once()
 
     def test_get_query_1d(self):
         c = self._create_chart(test_data=None, configuration="uptime")

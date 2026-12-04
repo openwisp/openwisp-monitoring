@@ -641,6 +641,11 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
         cases = (
             ("empty actions", {}, True),
             ("equivalent duration", {"delete": {}}, False),
+            (
+                "expanded default action",
+                {"delete": {}, "delete_searchable_snapshot": True},
+                False,
+            ),
         )
         for name, actions, should_update in cases:
             with self.subTest(name=name):

@@ -153,14 +153,22 @@ class DatabaseClient(BaseTimeseriesClient):
             )
         return op
 
-    def _clean_value(self, value):
+    def _clean_value(self, value, operator=None):
         if isinstance(value, datetime):
             return f"'{self._get_timestamp(value)}'"
         if isinstance(value, str):
-            return self._format_string_value(value)
+            return self._format_string_value(value, operator=operator)
         return value
 
-    def _format_string_value(self, value):
+    def _format_string_value(self, value, operator=None):
+        if (
+            operator in ("=~", "!~")
+            and isinstance(value, str)
+            and len(value) >= 2
+            and value.startswith("/")
+            and value.endswith("/")
+        ):
+            return value
         return "'{}'".format(str(value).replace("\\", "\\\\").replace("'", "\\'"))
 
     @retry
@@ -344,7 +352,7 @@ class DatabaseClient(BaseTimeseriesClient):
         conditions = []
         for field, op, value in where:
             op = self._clean_operator(op)
-            value = self._clean_value(value)
+            value = self._clean_value(value, operator=op)
             conditions.append(f"{field} {op} {value}")
         # Add conditions (time and tags)
         if since:
@@ -423,9 +431,8 @@ class DatabaseClient(BaseTimeseriesClient):
         else:
             self.delete_series(key, tags)
 
-    @retry
     def _delete_point(self, key=None, tags=None, timestamp=None):
-        conditions = [f"time = '{self._get_timestamp(timestamp)}'"]
+        conditions = [f"time = {self._clean_value(self._get_timestamp(timestamp))}"]
         for tag_key, tag_value in (tags or {}).items():
             conditions.append(f'"{tag_key}" = {self._format_string_value(tag_value)}')
         measurement = f'FROM "{key}" ' if key else ""

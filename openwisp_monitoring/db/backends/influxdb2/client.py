@@ -652,8 +652,11 @@ class DatabaseClient(BaseTimeseriesClient):
         """Write over UDP when payload size allows, otherwise use HTTP."""
         udp_points = points if isinstance(points, list) else [points]
         payload = make_lines({"points": udp_points}).rstrip("\n").encode()
+        use_http = not self.use_udp or len(payload) > 65000
+        if use_http:
+            self.ensure_synced_for_write()
         try:
-            if not self.use_udp or len(payload) > 65000:
+            if use_http:
                 return self._write_api.write(
                     bucket=bucket, org=self.user, record=points
                 )
@@ -724,7 +727,6 @@ class DatabaseClient(BaseTimeseriesClient):
             )
 
     def write(self, name: str, values: TimeseriesFields, **kwargs: Any) -> None:
-        self.ensure_synced_for_write()
         timestamp = self._get_timestamp(timestamp=kwargs.get("timestamp"))
         if kwargs.get("database") and kwargs.get("database") != self.db_name:
             logger.warning(
@@ -746,7 +748,8 @@ class DatabaseClient(BaseTimeseriesClient):
 
     def batch_write(self, metric_data: Sequence[BatchWritePayload]) -> None:
         """Write multiple data points in batch."""
-        self.ensure_synced_for_write()
+        if not metric_data:
+            return
         points_by_bucket = {}
         for data in metric_data:
             if data.get("database") and data.get("database") != self.db_name:

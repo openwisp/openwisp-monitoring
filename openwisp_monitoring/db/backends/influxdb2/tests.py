@@ -331,6 +331,56 @@ class TestInfluxDb2Client(RequireTimeseriesBackendMixin, TestCase):
         self.assertEqual(record["fields"], {"field1": 10, "field2": 20})
         self.assertEqual(call_args[1]["bucket"], settings.TIMESERIES_DATABASE["NAME"])
 
+    @patch.object(DatabaseClient, "_write_api")
+    def test_write_sync_failure_prevents_http_write(self, mock_write_api):
+        with patch.object(self.timeseries_db, "use_udp", False):
+            with patch.object(
+                self.timeseries_db,
+                "ensure_synced",
+                side_effect=RuntimeError("sync failed"),
+            ):
+                with self.assertLogs(
+                    "openwisp_monitoring.db.backends.base", level="WARNING"
+                ):
+                    with self.assertRaises(TimeseriesWriteException):
+                        self.timeseries_db.write("test_measurement", {"field1": 10})
+        mock_write_api.write.assert_not_called()
+
+    @patch.object(DatabaseClient, "_write_api")
+    def test_batch_write_sync_failure_prevents_http_write(self, mock_write_api):
+        with patch.object(self.timeseries_db, "use_udp", False):
+            with patch.object(
+                self.timeseries_db,
+                "ensure_synced",
+                side_effect=RuntimeError("sync failed"),
+            ):
+                with self.assertLogs(
+                    "openwisp_monitoring.db.backends.base", level="WARNING"
+                ):
+                    with self.assertRaises(TimeseriesWriteException):
+                        self.timeseries_db.batch_write(
+                            [{"name": "test_measurement", "values": {"field1": 10}}]
+                        )
+        mock_write_api.write.assert_not_called()
+
+    def test_udp_writes_do_not_synchronize(self):
+        with patch.object(self.timeseries_db, "use_udp", True):
+            with patch.object(self.timeseries_db, "ensure_synced_for_write") as sync:
+                with patch.object(self.timeseries_db, "_write_udp") as udp_write:
+                    self.timeseries_db.write("test_measurement", {"field1": 10})
+                    self.timeseries_db.batch_write(
+                        [{"name": "test_measurement", "values": {"field1": 20}}]
+                    )
+        sync.assert_not_called()
+        self.assertEqual(udp_write.call_count, 2)
+
+    def test_empty_batch_write_does_not_synchronize(self):
+        with patch.object(self.timeseries_db, "ensure_synced_for_write") as sync:
+            with patch.object(self.timeseries_db, "_write") as write:
+                self.timeseries_db.batch_write([])
+        sync.assert_not_called()
+        write.assert_not_called()
+
     @patch.object(DatabaseClient, "_write")
     def test_write_preserves_zero_timestamp(self, mocked_write):
         with self.subTest("write"):
