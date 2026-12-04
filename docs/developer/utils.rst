@@ -258,6 +258,11 @@ the query will still use the right time range, but ``24h`` and ``7d``
 buckets may be aligned to UTC instead of the timezone selected by the
 user.
 
+Include ``{content_type_filter}`` and ``{object_id_filter}`` in both the
+``query`` and ``summary_query`` for metrics tied to a single object. These
+placeholders scope the results to the chart's object; without them, data
+from other objects may be mixed into the chart.
+
 Example:
 
 .. code-block:: python
@@ -274,6 +279,8 @@ Example:
                 'from(bucket: "{bucket}")'
                 " |> range(start: {time_start}{end_range})"
                 ' |> filter(fn: (r) => r._measurement == "{key}")'
+                "{content_type_filter}"
+                "{object_id_filter}"
                 ' |> filter(fn: (r) => r._field == "{field_name}")'
                 " |> aggregateWindow(every: {window}, fn: mean, "
                 'timeSrc: "_start"{window_timezone})'
@@ -287,6 +294,8 @@ Example:
                 'from(bucket: "{bucket}")'
                 " |> range(start: {time_start}{end_range})"
                 ' |> filter(fn: (r) => r._measurement == "{key}")'
+                "{content_type_filter}"
+                "{object_id_filter}"
                 ' |> filter(fn: (r) => r._field == "{field_name}")'
                 " |> mean()"
             )
