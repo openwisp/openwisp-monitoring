@@ -300,9 +300,8 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
 
     @tag("flaky_with_udp_writes")
     def test_device_location_change_updates_tags(self):
-        self.create_test_data(no_resources=True)
-        device = self.device_model.objects.first()
-        org = device.organization
+        org = self._create_org()
+        device = self._create_device(organization=org)
         location = self._create_location(organization=org, type="indoor")
         floorplan = self._create_floorplan(location=location)
         device_location = self._create_object_location(
@@ -311,49 +310,68 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         outdoor = self._create_location(organization=org, type="outdoor")
         data = self._data()
         del data["resources"]
-        self._post_data(device.id, device.key, data)
-
-        def assert_newest_point(location_id, floorplan_id, organization_id):
-            self._post_data(device.id, device.key, data)
-            metric = self.metric_queryset.get(
-                key="traffic", main_tags={"ifname": "wlan0"}
+        times = (
+            (timezone.now() - timedelta(minutes=10 - minute)).strftime(
+                "%d-%m-%Y_%H:%M:%S.%f"
             )
-            self.assertEqual(metric.extra_tags.get("location_id"), location_id)
-            self.assertEqual(metric.extra_tags.get("floorplan_id"), floorplan_id)
-            point = self._read_metric(
-                metric,
-                limit=1,
-                order="-time",
-                extra_fields=["organization_id", "location_id", "floorplan_id"],
-            )[0]
-            self.assertEqual(point.get("location_id"), location_id)
-            self.assertEqual(point.get("floorplan_id"), floorplan_id)
-            self.assertEqual(point["organization_id"], organization_id)
+            for minute in range(10)
+        )
+
+        def post_data():
+            self._post_data(device.id, device.key, data, time=next(times))
+
+        post_data()
+
+        def assert_point_tags(location_id, floorplan_id, organization_id):
+            post_data()
+            for key in ["traffic", "wifi_clients"]:
+                metric = self.metric_queryset.get(
+                    key=key, main_tags={"ifname": "wlan0"}
+                )
+                self.assertEqual(metric.extra_tags.get("location_id"), location_id)
+                self.assertEqual(metric.extra_tags.get("floorplan_id"), floorplan_id)
+                points = self._read_metric(
+                    metric,
+                    tags={
+                        "content_type": metric.content_type_key,
+                        "object_id": str(metric.object_id),
+                        **metric.main_tags,
+                    },
+                    order="time",
+                    extra_fields=["organization_id", "location_id", "floorplan_id"],
+                )
+                oldest, newest = points[0], points[-1]
+                self.assertEqual(oldest["location_id"], str(location.id))
+                self.assertEqual(oldest["floorplan_id"], str(floorplan.id))
+                self.assertEqual(oldest["organization_id"], str(org.id))
+                self.assertEqual(newest.get("location_id"), location_id)
+                self.assertEqual(newest.get("floorplan_id"), floorplan_id)
+                self.assertEqual(newest["organization_id"], organization_id)
 
         with self.subTest("floorplan removed"):
             device_location.floorplan = None
             device_location.save()
-            assert_newest_point(str(location.id), None, str(org.id))
+            assert_point_tags(str(location.id), None, str(org.id))
 
         with self.subTest("moved to a location without floorplan"):
             device_location.floorplan = floorplan
             device_location.save()
-            self._post_data(device.id, device.key, data)
+            post_data()
             device_location.location = outdoor
             device_location.floorplan = None
             device_location.indoor = None
             device_location.save()
-            assert_newest_point(str(outdoor.id), None, str(org.id))
+            assert_point_tags(str(outdoor.id), None, str(org.id))
 
         with self.subTest("location removed"):
             device_location.delete()
-            assert_newest_point(None, None, str(org.id))
+            assert_point_tags(None, None, str(org.id))
 
         with self.subTest("moved to another organization"):
             org2 = self._create_org(name="org2", slug="org2")
             device.organization = org2
             device.save()
-            assert_newest_point(None, None, str(org2.id))
+            assert_point_tags(None, None, str(org2.id))
 
     @tag("flaky_with_udp_writes")
     def test_200_multiple_measurements(self):
