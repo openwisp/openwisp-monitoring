@@ -216,6 +216,8 @@ class TestModels(TestMonitoringMixin, TestCase):
             self.assertNotEqual(first.pk, second.pk)
             first.refresh_from_db()
             self.assertNotIn("organization_id", first.extra_tags)
+            with self.assertRaises(Metric.MultipleObjectsReturned):
+                Metric._get_or_create(**options)
 
         with self.subTest("empty tags lookup cached first"):
             options = dict(name="wan", key="wan", configuration="test_metric")

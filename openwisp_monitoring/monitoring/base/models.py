@@ -209,8 +209,6 @@ class AbstractMetric(TimeStampedEditableModel):
 
     @classmethod
     def invalidate_cache(cls, instance, *args, **kwargs):
-        if kwargs.get("created", False):
-            return
         lookup = {
             "name": instance.name,
             "key": instance.key,
@@ -219,6 +217,8 @@ class AbstractMetric(TimeStampedEditableModel):
             "configuration": instance.configuration,
         }
         cls._get_metric.invalidate(**lookup)
+        if kwargs.get("created", False):
+            return
         cls._get_metric.invalidate(**lookup, main_tags=instance.main_tags)
 
     @property
