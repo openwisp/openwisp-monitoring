@@ -305,6 +305,37 @@ class TestDatabaseClient(RequireTimeseriesBackendMixin, TestMonitoringMixin, Tes
                     f'DELETE FROM "radius_acc" WHERE time = {expected_time}'
                 )
 
+    def test_delete_metric_data_escapes_identifiers(self):
+        cases = (
+            (
+                "ordinary identifiers",
+                "radius_acc",
+                {"calling_station_id": "value"},
+                'DELETE FROM "radius_acc" WHERE time = 0 '
+                "AND \"calling_station_id\" = 'value'",
+            ),
+            (
+                "quoted identifiers",
+                'radius"acc',
+                {'calling"station_id': "value"},
+                r"""DELETE FROM "radius\"acc" WHERE time = 0 """
+                r"""AND "calling\"station_id" = 'value'""",
+            ),
+            (
+                "backslash identifiers",
+                r"radius\acc",
+                {r"calling\station_id": "value"},
+                r"""DELETE FROM "radius\\acc" WHERE time = 0 """
+                r"""AND "calling\\station_id" = 'value'""",
+            ),
+            ("missing measurement", None, None, "DELETE WHERE time = 0"),
+        )
+        for name, key, tags, expected_query in cases:
+            with self.subTest(name=name):
+                with patch.object(timeseries_db, "query") as mocked_query:
+                    timeseries_db.delete_metric_data(key=key, tags=tags, timestamp=0)
+                mocked_query.assert_called_once_with(expected_query)
+
     def test_delete_point_uses_query_retry_boundary(self):
         with patch.object(
             timeseries_db, "query", side_effect=RuntimeError("query failed")

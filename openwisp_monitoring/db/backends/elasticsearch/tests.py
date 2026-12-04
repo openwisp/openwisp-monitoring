@@ -643,7 +643,7 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
             ("equivalent duration", {"delete": {}}, False),
             (
                 "expanded default action",
-                {"delete": {}, "delete_searchable_snapshot": True},
+                {"delete": {"delete_searchable_snapshot": True}},
                 False,
             ),
         )

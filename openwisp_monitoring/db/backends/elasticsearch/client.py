@@ -613,8 +613,14 @@ class DatabaseClient(BaseTimeseriesClient):
             ):
                 return False
             existing_delete_actions = dict(existing_delete_actions)
-            if existing_delete_actions.get("delete_searchable_snapshot") is True:
-                existing_delete_actions.pop("delete_searchable_snapshot")
+            existing_delete_action = existing_delete_actions.get("delete")
+            if (
+                isinstance(existing_delete_action, Mapping)
+                and existing_delete_action.get("delete_searchable_snapshot") is True
+            ):
+                existing_delete_action = dict(existing_delete_action)
+                existing_delete_action.pop("delete_searchable_snapshot")
+                existing_delete_actions["delete"] = existing_delete_action
             if (
                 "delete" not in existing_delete_actions
                 or existing_delete_actions != target_delete_actions

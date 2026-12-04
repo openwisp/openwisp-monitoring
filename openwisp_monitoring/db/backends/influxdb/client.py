@@ -12,7 +12,7 @@ from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
 from influxdb import InfluxDBClient
 from influxdb.exceptions import InfluxDBClientError
-from influxdb.line_protocol import make_lines
+from influxdb.line_protocol import make_lines, quote_ident
 
 from openwisp_monitoring.utils import retry
 
@@ -434,8 +434,10 @@ class DatabaseClient(BaseTimeseriesClient):
     def _delete_point(self, key=None, tags=None, timestamp=None):
         conditions = [f"time = {self._clean_value(self._get_timestamp(timestamp))}"]
         for tag_key, tag_value in (tags or {}).items():
-            conditions.append(f'"{tag_key}" = {self._format_string_value(tag_value)}')
-        measurement = f'FROM "{key}" ' if key else ""
+            conditions.append(
+                f"{quote_ident(tag_key)} = {self._format_string_value(tag_value)}"
+            )
+        measurement = f"FROM {quote_ident(key)} " if key else ""
         self.query(f'DELETE {measurement}WHERE {" AND ".join(conditions)}')
 
     @retry
