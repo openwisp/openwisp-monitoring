@@ -21,6 +21,7 @@ from openwisp_users.tests.utils import TestMultitenantAdminMixin
 from openwisp_utils.tests import capture_any_output, catch_signal
 
 from ... import settings as monitoring_settings
+from ...monitoring.configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
 from ...monitoring.signals import post_metric_write, pre_metric_write
 from ..api.serializers import WifiSessionSerializer
 from ..signals import device_metrics_received
@@ -371,6 +372,55 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
             device.organization = org2
             device.save()
             assert_point_tags(None, None, str(org2.id))
+
+    @tag("flaky_with_udp_writes")
+    @patch.dict(DEFAULT_DASHBOARD_TRAFFIC_CHART, {"__all__": ["wlan0"]})
+    def test_dashboard_traffic_after_location_change(self):
+        path = reverse("monitoring_general:api_dashboard_timeseries")
+        org = self._create_org()
+        device = self._create_device(organization=org)
+        location = self._create_location(organization=org, type="indoor")
+        floorplan = self._create_floorplan(location=location)
+        device_location = self._create_object_location(
+            content_object=device, location=location, floorplan=floorplan
+        )
+        data = self._data()
+        del data["resources"]
+        base_time = timezone.now() - timedelta(minutes=10)
+
+        def post_data(minute, rx_bytes):
+            data["interfaces"][0]["statistics"]["rx_bytes"] = rx_bytes
+            time = (base_time + timedelta(minutes=minute)).strftime(
+                "%d-%m-%Y_%H:%M:%S.%f"
+            )
+            self._post_data(device.id, device.key, data, time=time)
+
+        def download(**filters):
+            response = self.client.get(path, filters)
+            self.assertEqual(response.status_code, 200)
+            chart = next(
+                chart
+                for chart in response.data["charts"]
+                if chart["title"] == "General Traffic"
+            )
+            return chart["summary"]["download"]
+
+        post_data(0, 1000000000)
+
+        with self.subTest("floorplan removed"):
+            device_location.floorplan = None
+            device_location.save()
+            post_data(1, 3000000000)
+            self.assertEqual(download(floorplan_id=str(floorplan.id)), 1)
+            self.assertEqual(download(location_id=str(location.id)), 3)
+            self.assertEqual(download(organization_slug=org.slug), 3)
+
+        with self.subTest("location removed"):
+            device_location.delete()
+            post_data(2, 6000000000)
+            self.assertEqual(download(floorplan_id=str(floorplan.id)), 1)
+            self.assertEqual(download(location_id=str(location.id)), 3)
+            self.assertEqual(download(organization_slug=org.slug), 6)
 
     @tag("flaky_with_udp_writes")
     def test_200_multiple_measurements(self):
