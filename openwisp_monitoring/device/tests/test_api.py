@@ -310,10 +310,9 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         outdoor = self._create_location(organization=org, type="outdoor")
         data = self._data()
         del data["resources"]
+        base_time = timezone.now() - timedelta(minutes=10)
         times = (
-            (timezone.now() - timedelta(minutes=10 - minute)).strftime(
-                "%d-%m-%Y_%H:%M:%S.%f"
-            )
+            (base_time + timedelta(minutes=minute)).strftime("%d-%m-%Y_%H:%M:%S.%f")
             for minute in range(10)
         )
 
