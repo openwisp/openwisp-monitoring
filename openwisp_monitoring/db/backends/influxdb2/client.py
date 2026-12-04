@@ -242,7 +242,6 @@ class DatabaseClient(BaseTimeseriesClient):
         Args:
             db_name: Bucket name (equivalent to database in InfluxDB 1.x)
         """
-        self._db = None
         self.db_name = db_name or TIMESERIES_DB["NAME"]
         self.user = TIMESERIES_DB.get("USER", "openwisp")
         self.password = TIMESERIES_DB.get("PASSWORD", "")

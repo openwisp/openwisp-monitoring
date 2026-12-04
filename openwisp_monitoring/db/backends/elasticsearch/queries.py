@@ -17,6 +17,7 @@ class ElasticsearchQuery(dict):
         return ElasticsearchQuery(replace_value(query))
 
     def resolve(self, has_object_scope=False):
+        # Object scoping from content_type and object_id is applied later from params.
         return ElasticsearchQuery(deepcopy(self))
 
 

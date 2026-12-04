@@ -204,6 +204,8 @@ class QueryResultSet:
 
 
 class DatabaseClient(BaseTimeseriesClient):
+    """Elasticsearch client; same-timestamp ordering is process-local only."""
+
     backend_name = "elasticsearch"
     client_error = TransportError
     required_settings = ("BACKEND", "NAME")
@@ -1809,54 +1811,74 @@ class DatabaseClient(BaseTimeseriesClient):
     ) -> list[str]:
         if number <= 0:
             return []
-        # Dynamic field names must be discovered and summed without fetching a
-        # capped set of matching documents into the application.
+        field_prefix = f"{self._INDEXED_FIELD_PATHS['numeric']}."
+        numeric_types = {
+            "byte",
+            "short",
+            "integer",
+            "long",
+            "unsigned_long",
+            "half_float",
+            "float",
+            "double",
+            "scaled_float",
+        }
+        try:
+            field_caps = self.db.field_caps(
+                index=self._get_stream_name(params.get("retention_policy")),
+                fields=f"{field_prefix}*",
+                ignore_unavailable=True,
+                allow_no_indices=True,
+            )
+        except Exception as exception:
+            if self._is_not_found(exception):
+                return []
+            raise
+        fields = {}
+        for field_path, capabilities in sorted(field_caps.get("fields", {}).items()):
+            if not field_path.startswith(field_prefix) or not isinstance(
+                capabilities, Mapping
+            ):
+                continue
+            if not any(
+                field_type in numeric_types
+                and isinstance(capability, Mapping)
+                and capability.get("aggregatable")
+                for field_type, capability in capabilities.items()
+            ):
+                continue
+            fields[field_path.removeprefix(field_prefix)] = field_path
+        if not fields:
+            return []
+        field_aggregations = {}
+        for index, field_path in enumerate(fields.values()):
+            field_aggregations[f"field_{index}_sum"] = {"sum": {"field": field_path}}
+            field_aggregations[f"field_{index}_count"] = {
+                "value_count": {"field": field_path}
+            }
         search = {
             "size": 0,
             "query": self._build_chart_base_query(params, timezone_name=timezone),
             "aggs": {
                 "top_fields": {
-                    "scripted_metric": {
-                        "init_script": "state.totals = [:]",
-                        "map_script": (
-                            "def values = params['_source']['fields']; "
-                            "if (values == null) return; "
-                            "for (def entry : values.entrySet()) { "
-                            "def value = entry.getValue(); "
-                            "if (value instanceof Number) { "
-                            "def name = entry.getKey(); "
-                            "state.totals[name] = state.totals.containsKey(name) "
-                            "? state.totals[name] + value : value; "
-                            "} "
-                            "}"
-                        ),
-                        "combine_script": "return state.totals",
-                        "reduce_script": (
-                            "Map totals = [:]; "
-                            "for (def shard : states) { "
-                            "if (shard == null) continue; "
-                            "for (def entry : shard.entrySet()) { "
-                            "def name = entry.getKey(); "
-                            "totals[name] = totals.containsKey(name) "
-                            "? totals[name] + entry.getValue() : entry.getValue(); "
-                            "} "
-                            "} "
-                            "return totals"
-                        ),
-                    }
+                    "filter": {"match_all": {}},
+                    "aggs": field_aggregations,
                 }
             },
             "__index": self._get_stream_name(params.get("retention_policy")),
         }
         response = self.query(search, precision="s")
-        totals = (
-            response.get("aggregations", {}).get("top_fields", {}).get("value") or {}
-        )
-        totals = {
-            field: value
-            for field, value in totals.items()
-            if not isinstance(value, bool) and isinstance(value, (int, float))
-        }
+        aggregations = response.get("aggregations", {}).get("top_fields", {})
+        totals = {}
+        for index, field in enumerate(fields):
+            count_value = aggregations.get(f"field_{index}_count", {}).get("value", 0)
+            total = aggregations.get(f"field_{index}_sum", {}).get("value")
+            if (
+                count_value
+                and not isinstance(total, bool)
+                and isinstance(total, (int, float))
+            ):
+                totals[field] = total
         sorted_fields = sorted(totals.items(), key=lambda item: (-item[1], item[0]))
         return [field for field, _value in sorted_fields[:number]]
 

@@ -2132,34 +2132,109 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
 
     @patch.object(DatabaseClient, "query")
     def test_get_top_fields(self, mock_query):
-        mock_query.return_value = QueryResultSet(
-            {
-                "aggregations": {
-                    "top_fields": {
-                        "value": {
-                            "http2": 101,
-                            "ssh": 90,
-                            "udp": 80,
-                            "is_bool": True,
-                            "ignored": "string",
+        field_caps = {
+            "fields": {
+                f"indexed_fields.numeric.{name}": {
+                    "double": {"type": "double", "aggregatable": True}
+                }
+                for name in ("http2", "ssh", "udp", "zero")
+            }
+        }
+        field_caps["fields"]["indexed_fields.numeric.nested"] = {
+            "object": {"type": "object", "aggregatable": False}
+        }
+        field_caps["fields"]["indexed_fields.numeric.text"] = {
+            "keyword": {"type": "keyword", "aggregatable": True}
+        }
+        with patch.object(
+            self.timeseries_db.db, "field_caps", return_value=field_caps
+        ) as mock_field_caps:
+            mock_query.return_value = QueryResultSet(
+                {
+                    "aggregations": {
+                        "top_fields": {
+                            "field_0_sum": {"value": 101},
+                            "field_0_count": {"value": 1},
+                            "field_1_sum": {"value": 90},
+                            "field_1_count": {"value": 1},
+                            "field_2_sum": {"value": 80},
+                            "field_2_count": {"value": 1},
+                            "field_3_sum": {"value": 1000},
+                            "field_3_count": {"value": 0},
                         }
                     }
                 }
-            }
-        )
-        fields = self.timeseries_db._get_top_fields(
-            query=self.timeseries_db.get_default_chart_query(has_object_scope=False),
-            params={"key": "applications", "field_name": "app"},
-            chart_type="histogram",
-            group_map={"30d": "30d"},
-            number=2,
-            time="30d",
-        )
+            )
+            fields = self.timeseries_db._get_top_fields(
+                query=self.timeseries_db.get_default_chart_query(
+                    has_object_scope=False
+                ),
+                params={"key": "applications", "field_name": "app"},
+                chart_type="histogram",
+                group_map={"30d": "30d"},
+                number=2,
+                time="30d",
+            )
         self.assertEqual(fields, ["http2", "ssh"])
+        mock_field_caps.assert_called_once_with(
+            index=self.timeseries_db._get_stream_name(),
+            fields="indexed_fields.numeric.*",
+            ignore_unavailable=True,
+            allow_no_indices=True,
+        )
         search = mock_query.call_args.args[0]
         self.assertEqual(search["size"], 0)
         self.assertNotIn("_source", search)
-        self.assertIn("scripted_metric", search["aggs"]["top_fields"])
+        self.assertEqual(
+            search["aggs"]["top_fields"],
+            {
+                "filter": {"match_all": {}},
+                "aggs": {
+                    f"field_{index}_sum": {
+                        "sum": {"field": f"indexed_fields.numeric.{name}"}
+                    }
+                    for index, name in enumerate(("http2", "ssh", "udp", "zero"))
+                }
+                | {
+                    f"field_{index}_count": {
+                        "value_count": {"field": f"indexed_fields.numeric.{name}"}
+                    }
+                    for index, name in enumerate(("http2", "ssh", "udp", "zero"))
+                },
+            },
+        )
+
+    @patch.object(DatabaseClient, "query")
+    def test_get_top_fields_without_numeric_fields_does_not_search(self, mock_query):
+        cases = (
+            ("empty mapping", {"fields": {}}),
+            (
+                "object field only",
+                {"fields": {"indexed_fields.numeric.nested": {"object": {}}}},
+            ),
+            ("missing stream", _api_error(404, {})),
+        )
+        for name, field_caps in cases:
+            with self.subTest(name=name):
+                with patch.object(
+                    self.timeseries_db.db, "field_caps"
+                ) as mock_field_caps:
+                    if isinstance(field_caps, Exception):
+                        mock_field_caps.side_effect = field_caps
+                    else:
+                        mock_field_caps.return_value = field_caps
+                    self.assertEqual(
+                        self.timeseries_db._get_top_fields(
+                            query=None,
+                            params={"key": "applications"},
+                            chart_type="histogram",
+                            group_map={},
+                            number=2,
+                            time="30d",
+                        ),
+                        [],
+                    )
+        mock_query.assert_not_called()
 
     @patch.object(DatabaseClient, "query")
     def test_get_list_query_converts_chart_aggregations(self, mock_query):
