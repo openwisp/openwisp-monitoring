@@ -1,6 +1,16 @@
+import os
+import shutil
+import socket
+import socketserver
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
 
+import requests
 from celery.exceptions import Retry
 from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.test import TestCase, tag
@@ -26,7 +36,8 @@ from openwisp_monitoring.settings import MONITORING_TIMESERIES_RETRY_OPTIONS
 from openwisp_utils.tests import capture_stderr
 
 from ...exceptions import TimeseriesWriteException
-from .. import get_timeseries_database, timeseries_db
+from .. import TIMESERIES_DB, get_timeseries_database, timeseries_db
+from .client import DatabaseClient
 
 Chart = load_model("monitoring", "Chart")
 Notification = load_model("openwisp_notifications", "Notification")
@@ -41,6 +52,72 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
                 "TIMESERIES_DATABASE must be configured.",
             ):
                 get_timeseries_database()
+
+    def test_unix_socket(self):
+        class PingHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                # slow enough for concurrent requests to overlap
+                time.sleep(0.1)
+                self.send_response(204)
+                self.send_header("X-Influxdb-Version", "unix-socket-server")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        tmp_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_dir)
+        socket_path = os.path.join(tmp_dir, "influxdb.sock")
+        server = socketserver.ThreadingUnixStreamServer(socket_path, PingHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        options = {"unix_socket": socket_path}
+
+        with self.subTest("requests go through the socket"):
+            with patch.dict(TIMESERIES_DB["OPTIONS"], options):
+                self.assertEqual(DatabaseClient().db.ping(), "unix-socket-server")
+
+        with self.subTest("a proxy from the environment is not used"):
+            proxy_env = {"HTTP_PROXY": "http://127.0.0.1:9"}
+            with patch.dict(TIMESERIES_DB["OPTIONS"], options):
+                with patch.dict(os.environ, proxy_env):
+                    for name in ("http_proxy", "no_proxy", "NO_PROXY"):
+                        os.environ.pop(name, None)
+                    db = DatabaseClient().db
+                    self.assertEqual(db.ping(), "unix-socket-server")
+
+        with self.subTest("every client uses the socket when UDP writes are on"):
+            with patch.dict(TIMESERIES_DB["OPTIONS"], udp_writes=True, **options):
+                client = DatabaseClient()
+                for name in ("default", "short", "__all__"):
+                    self.assertEqual(client.dbs[name].ping(), "unix-socket-server")
+
+        with self.subTest("concurrent requests do not fill up the pool"):
+            with patch.dict(TIMESERIES_DB["OPTIONS"], options):
+                db = DatabaseClient().db
+                with self.assertNoLogs("urllib3.connectionpool", "WARNING"):
+                    with ThreadPoolExecutor(max_workers=5) as executor:
+                        results = list(executor.map(lambda _: db.ping(), range(5)))
+            self.assertEqual(set(results), {"unix-socket-server"})
+
+        with self.subTest("the client keeps working after close()"):
+            with patch.dict(TIMESERIES_DB["OPTIONS"], options):
+                db = DatabaseClient().db
+                db.close()
+                self.assertEqual(db.ping(), "unix-socket-server")
+
+        with self.subTest("the socket is closed when connecting fails"):
+            missing = {"unix_socket": os.path.join(tmp_dir, "missing.sock")}
+            with patch.dict(TIMESERIES_DB["OPTIONS"], missing):
+                with patch("socket.socket.close", autospec=True) as mocked_close:
+                    with self.assertRaises(requests.exceptions.ConnectionError):
+                        DatabaseClient().db.ping()
+            closed = [call.args[0] for call in mocked_close.call_args_list]
+            self.assertTrue(
+                any(sock.family == socket.AF_UNIX for sock in closed),
+                "the socket was not closed after the failed connection",
+            )
 
     def test_forbidden_queries(self):
         queries = [

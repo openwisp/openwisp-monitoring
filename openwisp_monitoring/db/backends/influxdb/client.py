@@ -18,6 +18,7 @@ from openwisp_monitoring.utils import retry
 
 from ...exceptions import TimeseriesWriteException
 from .. import TIMESERIES_DB
+from .unix_socket import UnixSocketAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -89,15 +90,26 @@ class DatabaseClient(object):
         """Returns an ``InfluxDBClient`` instance."""
         return self.dbs["default"]
 
+    def _client(self, **kwargs):
+        client = InfluxDBClient(
+            TIMESERIES_DB["HOST"],
+            TIMESERIES_DB["PORT"],
+            TIMESERIES_DB["USER"],
+            TIMESERIES_DB["PASSWORD"],
+            self.db_name,
+            **kwargs,
+        )
+        socket_path = TIMESERIES_DB.get("OPTIONS", {}).get("unix_socket")
+        if socket_path:
+            # InfluxDBClient mounts its own adapter in __init__,
+            # so the unix socket adapter must be mounted afterwards
+            client._session.mount("http://", UnixSocketAdapter(socket_path))
+        return client
+
     @cached_property
     def dbs(self):
         dbs = {
-            "default": InfluxDBClient(
-                TIMESERIES_DB["HOST"],
-                TIMESERIES_DB["PORT"],
-                TIMESERIES_DB["USER"],
-                TIMESERIES_DB["PASSWORD"],
-                self.db_name,
+            "default": self._client(
                 use_udp=TIMESERIES_DB.get("OPTIONS", {}).get("udp_writes", False),
                 udp_port=TIMESERIES_DB.get("OPTIONS", {}).get("udp_port", 8089),
             ),
@@ -106,22 +118,11 @@ class DatabaseClient(object):
             # When using UDP, InfluxDB allows only using one retention policy
             # per port. Therefore, we need to have different instances of
             # InfluxDBClient.
-            dbs["short"] = InfluxDBClient(
-                TIMESERIES_DB["HOST"],
-                TIMESERIES_DB["PORT"],
-                TIMESERIES_DB["USER"],
-                TIMESERIES_DB["PASSWORD"],
-                self.db_name,
+            dbs["short"] = self._client(
                 use_udp=TIMESERIES_DB.get("OPTIONS", {}).get("udp_writes", False),
                 udp_port=TIMESERIES_DB.get("OPTIONS", {}).get("udp_port", 8089) + 1,
             )
-            dbs["__all__"] = InfluxDBClient(
-                TIMESERIES_DB["HOST"],
-                TIMESERIES_DB["PORT"],
-                TIMESERIES_DB["USER"],
-                TIMESERIES_DB["PASSWORD"],
-                self.db_name,
-            )
+            dbs["__all__"] = self._client()
         else:
             dbs["short"] = dbs["default"]
             dbs["__all__"] = dbs["default"]
