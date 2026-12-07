@@ -21,6 +21,7 @@ from openwisp_users.tests.utils import TestMultitenantAdminMixin
 from openwisp_utils.tests import capture_any_output, catch_signal
 
 from ... import settings as monitoring_settings
+from ...monitoring.configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
 from ...monitoring.signals import post_metric_write, pre_metric_write
 from ..api.serializers import WifiSessionSerializer
 from ..signals import device_metrics_received
@@ -297,6 +298,129 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
             for point in points:
                 self.assertEqual(point["location_id"], str(location.id))
                 self.assertEqual(point["floorplan_id"], str(floorplan.id))
+
+    @tag("flaky_with_udp_writes")
+    def test_device_location_change_updates_tags(self):
+        org = self._create_org()
+        device = self._create_device(organization=org)
+        location = self._create_location(organization=org, type="indoor")
+        floorplan = self._create_floorplan(location=location)
+        device_location = self._create_object_location(
+            content_object=device, location=location, floorplan=floorplan
+        )
+        outdoor = self._create_location(organization=org, type="outdoor")
+        data = self._data()
+        del data["resources"]
+        base_time = timezone.now() - timedelta(minutes=10)
+        times = (
+            (base_time + timedelta(minutes=minute)).strftime("%d-%m-%Y_%H:%M:%S.%f")
+            for minute in range(10)
+        )
+
+        def post_data():
+            self._post_data(device.id, device.key, data, time=next(times))
+
+        post_data()
+
+        def assert_point_tags(location_id, floorplan_id, organization_id):
+            post_data()
+            for key in ["traffic", "wifi_clients"]:
+                metric = self.metric_queryset.get(
+                    key=key, main_tags={"ifname": "wlan0"}
+                )
+                self.assertEqual(metric.extra_tags.get("location_id"), location_id)
+                self.assertEqual(metric.extra_tags.get("floorplan_id"), floorplan_id)
+                points = self._read_metric(
+                    metric,
+                    tags={
+                        "content_type": metric.content_type_key,
+                        "object_id": str(metric.object_id),
+                        **metric.main_tags,
+                    },
+                    order="time",
+                    extra_fields=["organization_id", "location_id", "floorplan_id"],
+                )
+                oldest, newest = points[0], points[-1]
+                self.assertEqual(oldest["location_id"], str(location.id))
+                self.assertEqual(oldest["floorplan_id"], str(floorplan.id))
+                self.assertEqual(oldest["organization_id"], str(org.id))
+                self.assertEqual(newest.get("location_id"), location_id)
+                self.assertEqual(newest.get("floorplan_id"), floorplan_id)
+                self.assertEqual(newest["organization_id"], organization_id)
+
+        with self.subTest("floorplan removed"):
+            device_location.floorplan = None
+            device_location.save()
+            assert_point_tags(str(location.id), None, str(org.id))
+
+        with self.subTest("moved to a location without floorplan"):
+            device_location.floorplan = floorplan
+            device_location.save()
+            post_data()
+            device_location.location = outdoor
+            device_location.floorplan = None
+            device_location.indoor = None
+            device_location.save()
+            assert_point_tags(str(outdoor.id), None, str(org.id))
+
+        with self.subTest("location removed"):
+            device_location.delete()
+            assert_point_tags(None, None, str(org.id))
+
+        with self.subTest("moved to another organization"):
+            org2 = self._create_org(name="org2", slug="org2")
+            device.organization = org2
+            device.save()
+            assert_point_tags(None, None, str(org2.id))
+
+    @tag("flaky_with_udp_writes")
+    @patch.dict(DEFAULT_DASHBOARD_TRAFFIC_CHART, {"__all__": ["wlan0"]})
+    def test_dashboard_traffic_after_location_change(self):
+        path = reverse("monitoring_general:api_dashboard_timeseries")
+        org = self._create_org()
+        device = self._create_device(organization=org)
+        location = self._create_location(organization=org, type="indoor")
+        floorplan = self._create_floorplan(location=location)
+        device_location = self._create_object_location(
+            content_object=device, location=location, floorplan=floorplan
+        )
+        data = self._data()
+        del data["resources"]
+        base_time = timezone.now() - timedelta(minutes=10)
+
+        def post_data(minute, rx_bytes):
+            data["interfaces"][0]["statistics"]["rx_bytes"] = rx_bytes
+            time = (base_time + timedelta(minutes=minute)).strftime(
+                "%d-%m-%Y_%H:%M:%S.%f"
+            )
+            self._post_data(device.id, device.key, data, time=time)
+
+        def download(**filters):
+            response = self.client.get(path, filters)
+            self.assertEqual(response.status_code, 200)
+            chart = next(
+                chart
+                for chart in response.data["charts"]
+                if chart["title"] == "General Traffic"
+            )
+            return chart["summary"]["download"]
+
+        post_data(0, 1000000000)
+
+        with self.subTest("floorplan removed"):
+            device_location.floorplan = None
+            device_location.save()
+            post_data(1, 3000000000)
+            self.assertEqual(download(floorplan_id=str(floorplan.id)), 1)
+            self.assertEqual(download(location_id=str(location.id)), 3)
+            self.assertEqual(download(organization_slug=org.slug), 3)
+
+        with self.subTest("location removed"):
+            device_location.delete()
+            post_data(2, 6000000000)
+            self.assertEqual(download(floorplan_id=str(floorplan.id)), 1)
+            self.assertEqual(download(location_id=str(location.id)), 3)
+            self.assertEqual(download(organization_slug=org.slug), 6)
 
     @tag("flaky_with_udp_writes")
     def test_200_multiple_measurements(self):
