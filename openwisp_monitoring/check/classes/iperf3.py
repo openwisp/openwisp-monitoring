@@ -1,8 +1,11 @@
 import logging
+import math
 from functools import reduce
 from json import loads
 from json.decoder import JSONDecodeError
+from uuid import uuid4
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from jsonschema import draft7_format_checker, validate
@@ -166,6 +169,8 @@ def get_iperf3_schema():
 
 class Iperf3(BaseCheck):
     schema = get_iperf3_schema()
+    _COMMAND_TIMEOUT_BUFFER = 15
+    _MIN_COMMAND_TIMEOUT = 30
 
     def validate_params(self, params=None):
         try:
@@ -215,13 +220,14 @@ class Iperf3(BaseCheck):
         time = self._get_param(
             "client_options.time", "client_options.properties.time.default"
         )
+        lock_value = f"{self.related_object}:{uuid4().hex}"
         # Try to acquire a lock, or put task back on queue
         for server in available_iperf3_servers:
             server_lock_key = f"ow_monitoring_{org}_iperf3_check_{server}"
             # Set available_iperf3_server to the org device
             lock_acquired = cache.add(
                 server_lock_key,
-                str(self.related_object),
+                lock_value,
                 timeout=app_settings.IPERF3_CHECK_LOCK_EXPIRE,
             )
             if lock_acquired:
@@ -239,11 +245,46 @@ class Iperf3(BaseCheck):
             return
         try:
             # Execute the iperf3 check with current available server
-            result = self._run_iperf3_check(store, server, time)
+            return self._run_iperf3_check(store, server, time)
         finally:
-            # Release the lock after completion of the check
-            cache.delete(server_lock_key)
-            return result
+            # Release the lock only if this check still owns it
+            if cache.get(server_lock_key) == lock_value:
+                cache.delete(server_lock_key)
+
+    def _get_command_timeout(self, time):
+        """Return per-command SSH timeout in seconds based on iperf3 options."""
+        ct = self._get_param(
+            "client_options.connect_timeout",
+            "client_options.properties.connect_timeout.default",
+        )
+        timeout = max(
+            self._MIN_COMMAND_TIMEOUT,
+            math.ceil(time + (ct / 1000) + self._COMMAND_TIMEOUT_BUFFER),
+        )
+        bytes_opt = self._get_param(
+            "client_options.bytes", "client_options.properties.bytes.default"
+        )
+        blockcount = self._get_param(
+            "client_options.blockcount",
+            "client_options.properties.blockcount.default",
+        )
+        if bytes_opt or blockcount:
+            timeout = max(timeout, app_settings.IPERF3_CHECK_LOCK_EXPIRE // 2)
+        return timeout
+
+    def _exec_command(self, device_connection, command, timeout):
+        """Execute an SSH command, returning None on connection or timeout errors."""
+        try:
+            return device_connection.connector_instance.exec_command(
+                command, timeout=timeout, raise_unexpected_exit=False
+            )
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception as e:
+            logger.warning(
+                f'Iperf3 check failed for "{self.related_object}", error - {e}'
+            )
+            return None
 
     def _run_iperf3_check(self, store, server, time):
         try:
@@ -255,32 +296,42 @@ class Iperf3(BaseCheck):
                 f'Failed to get a working DeviceConnection for "{self.related_object}", iperf3 check skipped!'
             )
             return
-        command_tcp, command_udp = self._get_check_commands(server)
-
-        # TCP mode
-        result, exit_code = device_connection.connector_instance.exec_command(
-            command_tcp, raise_unexpected_exit=False
-        )
-        # Exit code 127 : command doesn't exist
-        if exit_code == 127:
-            logger.warning(
-                f'Iperf3 is not installed on the "{self.related_object}", error - {result.strip()}'
-            )
-            return
-
-        result_tcp = self._get_iperf3_result(result, exit_code, mode="TCP")
-        # UDP mode
-        result, exit_code = device_connection.connector_instance.exec_command(
-            command_udp, raise_unexpected_exit=False
-        )
-        result_udp = self._get_iperf3_result(result, exit_code, mode="UDP")
+        try:
+            timeout = self._get_command_timeout(time)
+            command_tcp, command_udp = self._get_check_commands(server)
+            # TCP mode
+            response = self._exec_command(device_connection, command_tcp, timeout)
+            if response is None:
+                return
+            result, exit_code = response
+            # Exit code 127 : command doesn't exist
+            if exit_code == 127:
+                logger.warning(
+                    f'Iperf3 is not installed on the "{self.related_object}", error - {result.strip()}'
+                )
+                return
+            result_tcp = self._get_iperf3_result(result, exit_code, mode="TCP")
+            # UDP mode
+            response = self._exec_command(device_connection, command_udp, timeout)
+            if response is None:
+                return
+            result, exit_code = response
+            result_udp = self._get_iperf3_result(result, exit_code, mode="UDP")
+        finally:
+            try:
+                device_connection.disconnect()
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception as e:
+                logger.warning(
+                    f'Failed to close DeviceConnection for "{self.related_object}", error - {e}'
+                )
         result = {}
         if store and result_tcp and result_udp:
             # Store iperf3_result field 1 if any mode passes, store 0 when both fails
             iperf3_result = result_tcp["iperf3_result"] | result_udp["iperf3_result"]
             result.update({**result_tcp, **result_udp, "iperf3_result": iperf3_result})
             self.timed_store(result)
-        device_connection.disconnect()
         return result
 
     def _get_check_commands(self, server):
