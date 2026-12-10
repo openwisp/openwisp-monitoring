@@ -17,9 +17,7 @@ sys.path.insert(0, "tests")
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "openwisp2.settings")
 
 
-def run_full_suite():
-    """Run coverage for the selected backend and transport."""
-    command = ["coverage", "run", "./runtests", "--suite"]
+def get_suite_config():
     backend = os.environ.get("TIMESERIES_BACKEND", "influxdb")
     udp = os.environ.get("TIMESERIES_UDP", "").strip().lower() in {
         "1",
@@ -31,6 +29,13 @@ def run_full_suite():
         raise ValueError(f"Unsupported TIMESERIES_BACKEND: {backend}")
     if backend == "elasticsearch" and udp:
         raise ValueError("Elasticsearch does not support UDP writes.")
+    return backend, udp
+
+
+def run_full_suite():
+    """Run coverage for the selected backend and transport."""
+    command = ["coverage", "run", "./runtests", "--suite"]
+    backend, udp = get_suite_config()
     default_env = os.environ.copy()
     default_env["TIMESERIES_BACKEND"] = backend
     default_env.pop("SAMPLE_APP", None)
@@ -88,6 +93,8 @@ if __name__ == "__main__":
 
     if len(sys.argv) == 1 or sys.argv[1:] == ["tests/test_runner.py"]:
         try:
+            if len(sys.argv) == 1:
+                get_suite_config()
             subprocess.run(
                 [
                     sys.executable,

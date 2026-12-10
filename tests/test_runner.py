@@ -147,6 +147,30 @@ class TestFullSuite(unittest.TestCase):
             ],
         )
 
+    def test_full_entrypoint_rejects_invalid_configuration_before_runner_tests(self):
+        cases = (
+            (
+                {"TIMESERIES_BACKEND": "invalid", "TIMESERIES_UDP": ""},
+                "Unsupported TIMESERIES_BACKEND: invalid",
+            ),
+            (
+                {"TIMESERIES_BACKEND": "elasticsearch", "TIMESERIES_UDP": "1"},
+                "Elasticsearch does not support UDP writes.",
+            ),
+        )
+        for environment, expected_error in cases:
+            with self.subTest(environment=environment):
+                with patch.dict(os.environ, environment), patch.object(
+                    sys, "path", sys.path[:]
+                ), patch.object(sys, "argv", ["runtests"]):
+                    with patch("subprocess.run") as run:
+                        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                            with self.assertRaises(SystemExit) as result:
+                                runpy.run_path("runtests", run_name="__main__")
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn(expected_error, stderr.getvalue())
+                run.assert_not_called()
+
     def test_focused_runner_tests_do_not_run_full_suite(self):
         with patch.object(sys, "argv", ["runtests", "tests/test_runner.py"]):
             with patch("subprocess.run") as run:
