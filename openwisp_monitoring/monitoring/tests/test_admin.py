@@ -76,7 +76,26 @@ class TestAdmin(TestMonitoringMixin, TestCase):
                 )
                 self.assertContains(r, 'placeholder="30"')
 
-    def test_alert_settings_invalid_input(self):
+    def test_admin_menu_groups(self):
+        # Test menu group (openwisp-utils menu group) for Metric and Check models
+        self._login_admin()
+        response = self.client.get(reverse("admin:index"))
+        with self.subTest("test menu group link for check model"):
+            url = reverse(f"admin:{self.check_app_label}_check_changelist")
+            self.assertContains(response, f'class="mg-link" href="{url}"')
+        with self.subTest("test menu group link for metric model"):
+            url = reverse(f"admin:{self.app_label}_metric_changelist")
+            self.assertContains(response, f'class="mg-link" href="{url}"')
+        with self.subTest('test "monitoring" group is registered'):
+            self.assertContains(
+                response,
+                '<div class="mg-dropdown-label">Monitoring </div>',
+                html=True,
+            )
+
+
+class TestAlertSettingsForm(TestCase):
+    def test_invalid_input(self):
         alert_s = AlertSettings(metric=Metric(configuration="ping"))
         form_class = modelform_factory(
             AlertSettings,
@@ -99,23 +118,6 @@ class TestAdmin(TestMonitoringMixin, TestCase):
         self.assertIn('placeholder="1"', threshold)
         self.assertIn('value="15"', tolerance)
         self.assertIn('placeholder="30"', tolerance)
-
-    def test_admin_menu_groups(self):
-        # Test menu group (openwisp-utils menu group) for Metric and Check models
-        self._login_admin()
-        response = self.client.get(reverse("admin:index"))
-        with self.subTest("test menu group link for check model"):
-            url = reverse(f"admin:{self.check_app_label}_check_changelist")
-            self.assertContains(response, f'class="mg-link" href="{url}"')
-        with self.subTest("test menu group link for metric model"):
-            url = reverse(f"admin:{self.app_label}_metric_changelist")
-            self.assertContains(response, f'class="mg-link" href="{url}"')
-        with self.subTest('test "monitoring" group is registered'):
-            self.assertContains(
-                response,
-                '<div class="mg-dropdown-label">Monitoring </div>',
-                html=True,
-            )
 
 
 class TestAlertSettingsInlineQueries(AssertNumQueriesSubTestMixin, TestCase):
