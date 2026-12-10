@@ -20,12 +20,15 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "openwisp2.settings")
 def run_full_suite():
     """Run coverage for the selected backend and transport."""
     command = ["coverage", "run", "./runtests", "--suite"]
-    backend = os.environ.get("TSDB", "influxdb")
+    backend = os.environ.get("TIMESERIES_BACKEND", "influxdb")
     udp = os.environ.get("TIMESERIES_UDP", "").strip().lower() in {
-        "1", "true", "yes", "on"
+        "1",
+        "true",
+        "yes",
+        "on",
     }
     if backend not in ("influxdb", "influxdb2", "elasticsearch"):
-        raise ValueError(f"Unsupported TSDB: {backend}")
+        raise ValueError(f"Unsupported TIMESERIES_BACKEND: {backend}")
     if backend == "elasticsearch" and udp:
         raise ValueError("Elasticsearch does not support UDP writes.")
     default_env = os.environ.copy()

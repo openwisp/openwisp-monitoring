@@ -246,17 +246,17 @@ first):
 
     ./runtests  # default: runs tests with InfluxDB 1.x over HTTP
     TIMESERIES_UDP=1 ./runtests  # InfluxDB 1.x over UDP
-    TSDB=influxdb2 ./runtests  # InfluxDB 2.x over HTTP
-    TSDB=influxdb2 TIMESERIES_UDP=1 ./runtests  # InfluxDB 2.x over UDP (via Telegraf)
-    TSDB=elasticsearch ./runtests  # Elasticsearch over HTTP
+    TIMESERIES_BACKEND=influxdb2 ./runtests  # InfluxDB 2.x over HTTP
+    TIMESERIES_BACKEND=influxdb2 TIMESERIES_UDP=1 ./runtests  # InfluxDB 2.x over UDP (via Telegraf)
+    TIMESERIES_BACKEND=elasticsearch ./runtests  # Elasticsearch over HTTP
 
 The ``./runtests`` script is the main test entry point. By default it runs
-the InfluxDB test flow. Set ``TSDB=influxdb2`` or ``TSDB=elasticsearch``
-to run the corresponding backend test flow instead. Set
-``TIMESERIES_UDP=1`` to run the UDP flow for an InfluxDB backend. When
-using ``TSDB=influxdb2 TIMESERIES_UDP=1``, Telegraf must be running
-because InfluxDB 2.x does not support UDP natively. Using ``--parallel``
-is not supported in this module.
+the InfluxDB test flow. Set ``TIMESERIES_BACKEND=influxdb2`` or
+``TIMESERIES_BACKEND=elasticsearch`` to run the corresponding backend test
+flow instead. Set ``TIMESERIES_UDP=1`` to run the UDP flow for an InfluxDB
+backend. When using ``TIMESERIES_BACKEND=influxdb2 TIMESERIES_UDP=1``,
+Telegraf must be running because InfluxDB 2.x does not support UDP
+natively. Using ``--parallel`` is not supported in this module.
 
 For focused tests, pass a dotted path, for example ``./runtests
 openwisp_monitoring.check.tests.test_models``. Run sample app tests

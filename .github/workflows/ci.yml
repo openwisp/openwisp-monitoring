@@ -168,7 +168,7 @@ jobs:
         if: ${{ !cancelled() && steps.deps.conclusion == 'success' }}
         run: ./runtests
         env:
-          TSDB: ${{ matrix.tsdb }}
+          TIMESERIES_BACKEND: ${{ matrix.tsdb }}
           TIMESERIES_UDP: ${{ matrix.udp && '1' || '' }}
           SELENIUM_HEADLESS: 1
           GECKO_LOG: 1

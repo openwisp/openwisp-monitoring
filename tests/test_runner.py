@@ -22,7 +22,11 @@ class TestFullSuite(unittest.TestCase):
             with self.subTest(backend=backend, udp=udp):
                 with patch.dict(
                     os.environ,
-                    {"TSDB": backend, "TIMESERIES_UDP": udp, "SAMPLE_APP": "1"},
+                    {
+                        "TIMESERIES_BACKEND": backend,
+                        "TIMESERIES_UDP": udp,
+                        "SAMPLE_APP": "1",
+                    },
                 ), patch.object(sys, "path", sys.path[:]):
                     runner = runpy.run_path("runtests")
                     with patch("subprocess.run") as run:
@@ -42,7 +46,8 @@ class TestFullSuite(unittest.TestCase):
         for backend, udp in (("invalid", ""), ("elasticsearch", "1")):
             with self.subTest(backend=backend, udp=udp):
                 with patch.dict(
-                    os.environ, {"TSDB": backend, "TIMESERIES_UDP": udp}
+                    os.environ,
+                    {"TIMESERIES_BACKEND": backend, "TIMESERIES_UDP": udp},
                 ), patch.object(sys, "path", sys.path[:]):
                     runner = runpy.run_path("runtests")
                     with patch("subprocess.run") as run:
@@ -76,6 +81,20 @@ class TestFullSuite(unittest.TestCase):
             self.assertNotIn("SAMPLE_APP", os.environ)
             validate.assert_called_once()
             execute.assert_called_once_with(["runtests", "test", label, "--failfast"])
+
+    def test_focused_tests_use_timeseries_backend(self):
+        label = "openwisp_monitoring.db.backends.influxdb2.tests"
+        with patch.dict(os.environ, {"TIMESERIES_BACKEND": "influxdb2"}), patch.object(
+            sys, "path", sys.path[:]
+        ), patch.object(sys, "argv", ["runtests", label]):
+            with patch("django.setup"), patch(
+                "openwisp_utils.test.runner.validate_test_labels"
+            ), patch("django.core.management.execute_from_command_line") as execute:
+                with self.assertRaises(SystemExit) as result:
+                    runpy.run_path("runtests", run_name="__main__")
+            self.assertEqual(result.exception.code, 0)
+            self.assertEqual(os.environ["TIMESERIES_BACKEND"], "influxdb2")
+            execute.assert_called_once_with(["runtests", "test", label])
 
     def test_suite_rejects_unsupported_options(self):
         with patch.dict(os.environ), patch.object(
