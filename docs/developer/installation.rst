@@ -45,13 +45,16 @@ Install system packages:
     sudo apt install -y sqlite3 libsqlite3-dev openssl libssl-dev
     sudo apt install -y gdal-bin libproj-dev libgeos-dev libspatialite-dev libsqlite3-mod-spatialite
     sudo apt install -y fping
-    sudo apt install -y chromium
+    # For running E2E Selenium tests (Firefox is the default browser)
+    sudo apt install firefox chromium
 
-Fork and clone the forked repository:
+Fork the `openwisp-monitoring repository
+<https://github.com/openwisp/openwisp-monitoring>`_ on GitHub, then clone
+your fork. Replace ``YOUR_GITHUB_USERNAME`` with your GitHub username:
 
 .. code-block:: shell
 
-    git clone git://github.com/<your_fork>/openwisp-monitoring
+    git clone git@github.com:YOUR_GITHUB_USERNAME/openwisp-monitoring.git
 
 Navigate into the cloned repository:
 
@@ -235,8 +238,9 @@ Launch development server:
 
 You can access the admin interface at ``http://127.0.0.1:8000/admin/``.
 
-Run tests with (make sure you have the :ref:`selenium dependencies
-<selenium_dependencies>` installed locally first):
+From the repository root, run tests with (make sure you have the
+:ref:`selenium dependencies <selenium_dependencies>` installed locally
+first):
 
 .. code-block:: shell
 
@@ -253,6 +257,10 @@ to run the corresponding backend test flow instead. Set
 using ``TSDB=influxdb2 TIMESERIES_UDP=1``, Telegraf must be running
 because InfluxDB 2.x does not support UDP natively. Using ``--parallel``
 is not supported in this module.
+
+For focused tests, pass a dotted path, for example ``./runtests
+openwisp_monitoring.check.tests.test_models``. Run sample app tests
+separately because they use different models.
 
 Run quality assurance tests with:
 
@@ -281,11 +289,11 @@ To install the latest development version tarball via HTTPs:
 
     pip install https://github.com/openwisp/openwisp-monitoring/tarball/master
 
-Alternatively you can use the git protocol:
+Alternatively you can install the latest development version from Git:
 
 .. code-block:: shell
 
-    pip install -e git+git://github.com/openwisp/openwisp-monitoring#egg=openwisp_monitoring
+    pip install -e git+https://github.com/openwisp/openwisp-monitoring#egg=openwisp_monitoring
 
 Install and Run on Docker
 -------------------------
