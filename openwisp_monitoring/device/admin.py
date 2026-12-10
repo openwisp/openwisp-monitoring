@@ -28,8 +28,11 @@ from openwisp_controller.geo.admin import DeviceLocationInline
 from openwisp_users.multitenancy import MultitenantAdminMixin
 from openwisp_utils.admin import ReadOnlyAdmin
 
-from ..monitoring.admin import AlertSettingsForm as BaseAlertSettingsForm
-from ..monitoring.admin import AlertSettingsQuerysetMixin, MetricAdmin
+from ..monitoring.admin import (
+    AlertSettingsForm,
+    AlertSettingsQuerysetMixin,
+    MetricAdmin,
+)
 from ..settings import MONITORING_API_BASEURL, MONITORING_API_URLCONF
 from . import settings as app_settings
 from .exportable import DeviceMonitoringResource
@@ -152,30 +155,6 @@ class CheckInline(DeactivatedDeviceReadOnlyInlinePermissionMixin, GenericStacked
         ):
             return ["check_type"]
         return super().get_readonly_fields(request, obj)
-
-
-class AlertSettingsForm(BaseAlertSettingsForm):
-    def _post_clean(self):
-        self.instance._delete_instance = False
-        if all(
-            self.cleaned_data[field] is None
-            for field in [
-                "custom_operator",
-                "custom_threshold",
-                "custom_tolerance",
-            ]
-        ):
-            # "_delete_instance" flag signifies that
-            # the fields have been set to None by the
-            # user. Hence, the object should be deleted.
-            self.instance._delete_instance = True
-        super()._post_clean()
-
-    def save(self, commit=True):
-        if self.instance._delete_instance:
-            self.instance.delete()
-            return self.instance
-        return super().save(commit)
 
 
 class AlertSettingsInline(

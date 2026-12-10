@@ -28,12 +28,15 @@ bandwidth** has been less than **10Mbit/s** for more than **2 days**.
    future changes to those defaults.
 
    To restore the inherited threshold and tolerance, clear those two
-   fields, leave an operator selected, and save. The selected operator
-   still applies. To restore all defaults, also select the default
-   operator.
+   fields and save. To also restore the inherited operator, select the
+   empty option or the default operator. Clearing all three fields keeps
+   the alert settings and applies the defaults.
 
-   On the device page, clearing the operator, threshold, and tolerance and
-   saving deletes the alert settings rather than restoring defaults.
+   To stop receiving alerts for a metric, uncheck **Alerts enabled**. The
+   metric still affects the health status of the device. Ticking
+   **Delete** and saving removes the alert settings: the metric no longer
+   affects the health status of the device and is no longer listed in this
+   section.
 
 .. figure:: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/1.1/device-inline-alertsettings.png
     :target: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/1.1/device-inline-alertsettings.png

@@ -780,6 +780,9 @@ class TestAdmin(
                 response,
                 'metric-content_type-object_id-0-alertsettings-0-custom_tolerance" value="30"',
             )
+            self.assertContains(
+                response, "metric-content_type-object_id-0-alertsettings-0-DELETE"
+            )
 
         with self.subTest(
             "Test when a user does not have permission to access models or inline"
@@ -856,6 +859,9 @@ class TestAdmin(
             self.assertContains(
                 response,
                 "form-row field-custom_tolerance",
+            )
+            self.assertNotContains(
+                response, "metric-content_type-object_id-0-alertsettings-0-DELETE"
             )
 
     def test_alert_settings_inline_post(self):
@@ -940,19 +946,11 @@ class TestAdmin(
             _assert_alertsettings_inline(response, "<", 18, 99)
         _reset_alertsettings_inline()
 
-        with self.subTest("Test alert settings inline when all fields are absent"):
-            test_inline_params_present = {
-                f"{metric_model_name}-content_type-object_id-0-alertsettings-0-custom_operator": "<",
-                f"{metric_model_name}-content_type-object_id-0-alertsettings-0-custom_threshold": "99",
-                f"{metric_model_name}-content_type-object_id-0-alertsettings-0-custom_tolerance": "1880",
-            }
-            self._device_params.update(test_inline_params_present)
-            response = self.client.post(url, self._device_params)
-            _assert_alertsettings_inline(response, "<", 99, 1880)
-
-            alertsettings = AlertSettings.objects.first()
+        with self.subTest("Test clearing all fields restores the defaults"):
             metric = Metric.objects.first()
-
+            alertsettings = self._create_alert_settings(
+                metric=metric, custom_operator=">"
+            )
             test_inline_params_absent = {
                 f"{metric_model_name}-content_type-object_id-INITIAL_FORMS": "1",
                 f"{metric_model_name}-content_type-object_id-0-id": str(metric.id),
@@ -970,8 +968,22 @@ class TestAdmin(
             }
             self._device_params.update(test_inline_params_absent)
             response = self.client.post(url, self._device_params)
-            # If all the fields are empty, then it deletes the AlertSettings object
-            # to prevent the default value from being used as a fallback
+            # Clearing a customized operator while the numeric fields are
+            # inherited must not delete the alert settings
+            _assert_alertsettings_inline(response, "<", 1, 0)
+            alertsettings.refresh_from_db()
+            self.assertIsNone(alertsettings.custom_operator)
+            self.assertIsNone(alertsettings.custom_threshold)
+            self.assertIsNone(alertsettings.custom_tolerance)
+            self.assertTrue(alertsettings.is_active)
+
+        with self.subTest("Test deleting alert settings explicitly"):
+            self.assertEqual(AlertSettings.objects.count(), 1)
+            params = {
+                **self._device_params,
+                f"{metric_model_name}-content_type-object_id-0-alertsettings-0-DELETE": "on",
+            }
+            response = self.client.post(url, params)
             self.assertEqual(response.status_code, 302)
             self.assertEqual(Metric.objects.count(), 1)
             self.assertEqual(AlertSettings.objects.count(), 0)
