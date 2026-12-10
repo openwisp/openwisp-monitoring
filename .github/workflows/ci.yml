@@ -129,16 +129,19 @@ jobs:
 
       - name: Start Timeseries DB
         if: ${{ !cancelled() && steps.deps.conclusion == 'success' }}
+        env:
+          TIMESERIES_BACKEND: ${{ matrix.tsdb }}
+          UDP: ${{ matrix.udp }}
         run: |
-          services=("${{ matrix.tsdb }}")
-          if [ "${{ matrix.udp }}" = "true" ] && [ "${{ matrix.tsdb }}" = "influxdb2" ]; then
+          services=("$TIMESERIES_BACKEND")
+          if [ "$UDP" = "true" ] && [ "$TIMESERIES_BACKEND" = "influxdb2" ]; then
             services+=(telegraf)
           fi
           docker compose up -d "${services[@]}"
 
-          if [ "${{ matrix.tsdb }}" = "influxdb2" ]; then
+          if [ "$TIMESERIES_BACKEND" = "influxdb2" ]; then
             url="http://localhost:8087/health"
-          elif [ "${{ matrix.tsdb }}" = "elasticsearch" ]; then
+          elif [ "$TIMESERIES_BACKEND" = "elasticsearch" ]; then
             url="http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=2s&filter_path=status"
           else
             url="http://localhost:8086/query?q=SHOW%20DATABASES"
@@ -146,7 +149,7 @@ jobs:
 
           for attempt in $(seq 1 30); do
             if response=$(curl -fsS "$url" 2>/dev/null); then
-              if [ "${{ matrix.tsdb }}" != "elasticsearch" ] || \
+              if [ "$TIMESERIES_BACKEND" != "elasticsearch" ] || \
                 printf "%s" "$response" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"(yellow|green)"'; then
                 exit 0
               fi
