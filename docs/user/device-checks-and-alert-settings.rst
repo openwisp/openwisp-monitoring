@@ -34,9 +34,9 @@ bandwidth** has been less than **10Mbit/s** for more than **2 days**.
 
    To stop receiving alerts for a metric, uncheck **Alerts enabled**. The
    metric still affects the health status of the device. Ticking
-   **Delete** and saving removes the alert settings: the metric no longer
-   affects the health status of the device and is no longer listed in this
-   section.
+   **Delete** and saving removes the alert settings: the health of the
+   metric is no longer evaluated and the metric is no longer listed in
+   this section.
 
 .. figure:: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/1.1/device-inline-alertsettings.png
     :target: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/1.1/device-inline-alertsettings.png
