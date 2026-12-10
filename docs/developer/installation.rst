@@ -79,6 +79,7 @@ well:
 
 .. code-block:: shell
 
+    docker compose stop influxdb
     docker compose up -d redis influxdb2 telegraf
 
 Setup and activate a virtual-environment. (we'll be using `virtualenv
@@ -154,7 +155,7 @@ Optional Elasticsearch connection overrides are:
 
 .. code-block:: shell
 
-    # Defaults to openwisp2
+    # Defaults to TIMESERIES_DB, or openwisp2
     export ELASTICSEARCH_NAME=openwisp2
 
     # Defaults to localhost and 9200
@@ -253,6 +254,9 @@ first):
     TIMESERIES_BACKEND=influxdb2 ./runtests  # InfluxDB 2.x over HTTP
     TIMESERIES_BACKEND=influxdb2 TIMESERIES_UDP=1 ./runtests  # InfluxDB 2.x over UDP (via Telegraf)
     TIMESERIES_BACKEND=elasticsearch ./runtests  # Elasticsearch over HTTP
+
+These examples assume ``TIMESERIES_BACKEND`` and ``TIMESERIES_UDP`` are not
+already exported in your shell; unset them first if needed.
 
 The ``./runtests`` script is the main test entry point. By default it runs
 the InfluxDB test flow. Set ``TIMESERIES_BACKEND=influxdb2`` or
