@@ -134,6 +134,10 @@ credentials, you can override the defaults with:
     export INFLUXDB2_BUCKET=openwisp2
     export REDIS_HOST=localhost
 
+When overriding ``INFLUXDB2_BUCKET``, set ``TIMESERIES_DB`` to the same
+value before starting the Docker Compose stack; the Telegraf configuration
+uses ``TIMESERIES_DB`` to select its bucket.
+
 If you are using Elasticsearch 9.x, the only required environment variable
 for local development is:
 
