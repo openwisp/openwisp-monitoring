@@ -17,8 +17,26 @@ The following example shows how to use the
 bandwidth** has been less than **10Mbit/s** for more than **2 days**.
 
 1. By default, :ref:`Iperf3 checks <iperf3_check>` come with default alert
-settings, but it is easy to customize alert settings through the device
-page as shown below:
+   settings, but it is easy to customize alert settings through the device
+   page as shown below:
+
+   When the threshold and tolerance are not customized, their input fields
+   are empty and display the inherited defaults from global settings as
+   placeholders. The operator remains selected. Entering values different
+   from the defaults overrides them for that metric. On saving, values
+   equal to the current defaults are not kept as overrides, so they follow
+   future changes to those defaults.
+
+   To restore the inherited threshold and tolerance, clear those two
+   fields and save. To also restore the inherited operator, select the
+   empty option or the default operator. Clearing all three fields keeps
+   the alert settings and applies the defaults.
+
+   To stop receiving alerts for a metric, uncheck **Alerts enabled**. The
+   metric still affects the health status of the device. Ticking
+   **Delete** and saving removes the alert settings: the health of the
+   metric is no longer evaluated and the metric is no longer listed in
+   this section.
 
 .. figure:: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/1.1/device-inline-alertsettings.png
     :target: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/1.1/device-inline-alertsettings.png

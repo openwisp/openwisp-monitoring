@@ -6,7 +6,6 @@ from django.contrib import admin
 from django.contrib.contenttypes.admin import GenericStackedInline
 from django.contrib.contenttypes.forms import BaseGenericInlineFormSet
 from django.contrib.contenttypes.models import ContentType
-from django.forms import ModelForm
 from django.templatetags.static import static
 from django.urls import resolve, reverse
 from django.utils import timezone
@@ -29,7 +28,11 @@ from openwisp_controller.geo.admin import DeviceLocationInline
 from openwisp_users.multitenancy import MultitenantAdminMixin
 from openwisp_utils.admin import ReadOnlyAdmin
 
-from ..monitoring.admin import MetricAdmin
+from ..monitoring.admin import (
+    AlertSettingsForm,
+    AlertSettingsQuerysetMixin,
+    MetricAdmin,
+)
 from ..settings import MONITORING_API_BASEURL, MONITORING_API_URLCONF
 from . import settings as app_settings
 from .exportable import DeviceMonitoringResource
@@ -154,41 +157,9 @@ class CheckInline(DeactivatedDeviceReadOnlyInlinePermissionMixin, GenericStacked
         return super().get_readonly_fields(request, obj)
 
 
-class AlertSettingsForm(ModelForm):
-    def __init__(self, *args, **kwargs):
-        instance = kwargs.get("instance")
-        if instance:
-            kwargs["initial"] = {
-                "custom_tolerance": instance.tolerance,
-                "custom_operator": instance.operator,
-                "custom_threshold": instance.threshold,
-            }
-        super().__init__(*args, **kwargs)
-
-    def _post_clean(self):
-        self.instance._delete_instance = False
-        if all(
-            self.cleaned_data[field] is None
-            for field in [
-                "custom_operator",
-                "custom_threshold",
-                "custom_tolerance",
-            ]
-        ):
-            # "_delete_instance" flag signifies that
-            # the fields have been set to None by the
-            # user. Hence, the object should be deleted.
-            self.instance._delete_instance = True
-        super()._post_clean()
-
-    def save(self, commit=True):
-        if self.instance._delete_instance:
-            self.instance.delete()
-            return self.instance
-        return super().save(commit)
-
-
-class AlertSettingsInline(InlinePermissionMixin, NestedStackedInline):
+class AlertSettingsInline(
+    AlertSettingsQuerysetMixin, InlinePermissionMixin, NestedStackedInline
+):
     model = AlertSettings
     extra = 1
     max_num = 1
