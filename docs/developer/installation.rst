@@ -255,8 +255,8 @@ first):
     TIMESERIES_BACKEND=influxdb2 TIMESERIES_UDP=1 ./runtests  # InfluxDB 2.x over UDP (via Telegraf)
     TIMESERIES_BACKEND=elasticsearch ./runtests  # Elasticsearch over HTTP
 
-These examples assume ``TIMESERIES_BACKEND`` and ``TIMESERIES_UDP`` are not
-already exported in your shell; unset them first if needed.
+These examples assume ``TIMESERIES_BACKEND`` and ``TIMESERIES_UDP`` are
+not already exported in your shell; unset them first if needed.
 
 The ``./runtests`` script is the main test entry point. By default it runs
 the InfluxDB test flow. Set ``TIMESERIES_BACKEND=influxdb2`` or
