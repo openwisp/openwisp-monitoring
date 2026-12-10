@@ -17,20 +17,40 @@ sys.path.insert(0, "tests")
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "openwisp2.settings")
 
 
+def get_suite_config():
+    backend = os.environ.get("TIMESERIES_BACKEND", "influxdb")
+    udp = os.environ.get("TIMESERIES_UDP", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if backend not in ("influxdb", "influxdb2", "elasticsearch"):
+        raise ValueError(f"Unsupported TIMESERIES_BACKEND: {backend}")
+    if backend == "elasticsearch" and udp:
+        raise ValueError("Elasticsearch does not support UDP writes.")
+    return backend, udp
+
+
 def run_full_suite():
-    """Run the standard, sample-app, and UDP coverage configurations."""
+    """Run coverage for the selected backend and transport."""
     command = ["coverage", "run", "./runtests", "--suite"]
+    backend, udp = get_suite_config()
     default_env = os.environ.copy()
+    default_env["TIMESERIES_BACKEND"] = backend
     default_env.pop("SAMPLE_APP", None)
     default_env.pop("TIMESERIES_UDP", None)
     sample_env = {**default_env, "SAMPLE_APP": "1"}
     udp_env = {**default_env, "TIMESERIES_UDP": "1"}
     subprocess.run(["coverage", "erase"], check=True)
-    subprocess.run(command, env=default_env, check=True)
-    subprocess.run(
-        command + ["--exclude-tag=selenium_tests"], env=sample_env, check=True
-    )
-    subprocess.run(command + ["--exclude-tag=selenium_tests"], env=udp_env, check=True)
+    if udp:
+        subprocess.run(command + ["--exclude-tag=selenium_tests"], env=udp_env, check=True)
+    else:
+        subprocess.run(command, env=default_env, check=True)
+        if backend in ("influxdb", "influxdb2"):
+            subprocess.run(
+                command + ["--exclude-tag=selenium_tests"], env=sample_env, check=True
+            )
     subprocess.run(["coverage", "combine"], check=True)
     subprocess.run(["coverage", "xml"], check=True)
 
@@ -53,6 +73,8 @@ def run_focused_tests(arguments):
         exact_modules=(
             *sample_modules,
             "openwisp_monitoring.db.backends.influxdb.tests",
+            "openwisp_monitoring.db.backends.influxdb2.tests",
+            "openwisp_monitoring.db.backends.elasticsearch.tests",
         ),
     )
     try:
@@ -71,6 +93,8 @@ if __name__ == "__main__":
 
     if len(sys.argv) == 1 or sys.argv[1:] == ["tests/test_runner.py"]:
         try:
+            if len(sys.argv) == 1:
+                get_suite_config()
             subprocess.run(
                 [
                     sys.executable,
@@ -88,6 +112,9 @@ if __name__ == "__main__":
                 run_full_suite()
         except subprocess.CalledProcessError as error:
             sys.exit(error.returncode)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            sys.exit(2)
         sys.exit(0)
     if sys.argv[1] != "--suite":
         run_focused_tests(sys.argv[1:])

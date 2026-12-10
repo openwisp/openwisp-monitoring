@@ -18,6 +18,6 @@ if [ "${CI_SYSTEM_DEPS_READY:-0}" = 1 ]; then
 fi
 
 python -m pip install -U pip wheel setuptools
-python -m pip install -r requirements-test.txt
+python -m pip install -r requirements-test.txt "${DJANGO_VERSION:?Set DJANGO_VERSION to a CI matrix value}"
 python -m pip install -U -e .
 python -m pip install -U "${DJANGO_VERSION:?Set DJANGO_VERSION to a CI matrix value}"

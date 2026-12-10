@@ -12,17 +12,18 @@ from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
 from influxdb import InfluxDBClient
 from influxdb.exceptions import InfluxDBClientError
-from influxdb.line_protocol import make_lines
+from influxdb.line_protocol import make_lines, quote_ident
 
 from openwisp_monitoring.utils import retry
 
 from ...exceptions import TimeseriesWriteException
 from .. import TIMESERIES_DB
+from ..base import BaseTimeseriesClient
 
 logger = logging.getLogger(__name__)
 
 
-class DatabaseClient(object):
+class DatabaseClient(BaseTimeseriesClient):
     _AGGREGATE = [
         "COUNT",
         "DISTINCT",
@@ -54,6 +55,7 @@ class DatabaseClient(object):
     ]
     _FORBIDDEN = ["drop", "create", "delete", "alter", "into"]
     backend_name = "influxdb"
+    required_settings = ("BACKEND", "USER", "PASSWORD", "NAME", "HOST", "PORT")
     _OPERATORS = [
         "=",
         "!=",
@@ -69,6 +71,11 @@ class DatabaseClient(object):
         self._db = None
         self.db_name = db_name or TIMESERIES_DB["NAME"]
         self.client_error = InfluxDBClientError
+
+    def reset(self, db_name=None):
+        super().reset(db_name=db_name)
+        for attr in ("db", "dbs", "use_udp"):
+            self.__dict__.pop(attr, None)
 
     @retry
     def create_database(self):
@@ -91,6 +98,7 @@ class DatabaseClient(object):
 
     @cached_property
     def dbs(self):
+        udp_port = self._get_udp_port()
         dbs = {
             "default": InfluxDBClient(
                 TIMESERIES_DB["HOST"],
@@ -99,7 +107,7 @@ class DatabaseClient(object):
                 TIMESERIES_DB["PASSWORD"],
                 self.db_name,
                 use_udp=TIMESERIES_DB.get("OPTIONS", {}).get("udp_writes", False),
-                udp_port=TIMESERIES_DB.get("OPTIONS", {}).get("udp_port", 8089),
+                udp_port=udp_port,
             ),
         }
         if TIMESERIES_DB.get("OPTIONS", {}).get("udp_writes", False):
@@ -113,7 +121,7 @@ class DatabaseClient(object):
                 TIMESERIES_DB["PASSWORD"],
                 self.db_name,
                 use_udp=TIMESERIES_DB.get("OPTIONS", {}).get("udp_writes", False),
-                udp_port=TIMESERIES_DB.get("OPTIONS", {}).get("udp_port", 8089) + 1,
+                udp_port=self._get_udp_port(retention_policy="short"),
             )
             dbs["__all__"] = InfluxDBClient(
                 TIMESERIES_DB["HOST"],
@@ -131,6 +139,11 @@ class DatabaseClient(object):
     def use_udp(self):
         return TIMESERIES_DB.get("OPTIONS", {}).get("udp_writes", False)
 
+    def _get_udp_port(self, retention_policy=None):
+        """UDP routing needs dedicated listener ports to choose the target."""
+        udp_port = TIMESERIES_DB.get("OPTIONS", {}).get("udp_port", 8089)
+        return udp_port + 1 if retention_policy else udp_port
+
     def _clean_operator(self, op):
         """Returns the operator if it is valid."""
         if op not in self._OPERATORS:
@@ -140,10 +153,23 @@ class DatabaseClient(object):
             )
         return op
 
-    def _clean_value(self, value):
+    def _clean_value(self, value, operator=None):
         if isinstance(value, datetime):
             return f"'{self._get_timestamp(value)}'"
+        if isinstance(value, str):
+            return self._format_string_value(value, operator=operator)
         return value
+
+    def _format_string_value(self, value, operator=None):
+        if (
+            operator in ("=~", "!~")
+            and isinstance(value, str)
+            and len(value) >= 2
+            and value.startswith("/")
+            and value.endswith("/")
+        ):
+            return value
+        return "'{}'".format(str(value).replace("\\", "\\\\").replace("'", "\\'"))
 
     @retry
     def create_or_alter_retention_policy(self, name, duration):
@@ -161,8 +187,12 @@ class DatabaseClient(object):
         elif exists and duration_changed:
             self.db.alter_retention_policy(name=name, duration=duration)
 
-    @retry
     def query(self, query, precision=None, **kwargs):
+        self.ensure_synced()
+        return self._query(query, precision=precision, **kwargs)
+
+    @retry
+    def _query(self, query, precision=None, **kwargs):
         database = kwargs.get("database") or self.db_name
         return self.db.query(
             query,
@@ -214,12 +244,14 @@ class DatabaseClient(object):
             raise TimeseriesWriteException
 
     def _get_timestamp(self, timestamp=None):
-        timestamp = timestamp or now()
+        if timestamp is None:
+            timestamp = now()
         if isinstance(timestamp, datetime):
             return timestamp.isoformat(sep="T", timespec="microseconds")
         return timestamp
 
     def write(self, name, values, **kwargs):
+        self.ensure_synced_for_write()
         timestamp = self._get_timestamp(timestamp=kwargs.get("timestamp"))
         point = {
             "measurement": name,
@@ -234,6 +266,7 @@ class DatabaseClient(object):
         )
 
     def batch_write(self, metric_data):
+        self.ensure_synced_for_write()
         data_points = {}
         for data in metric_data:
             org = data.get("database") or self.db_name
@@ -260,6 +293,7 @@ class DatabaseClient(object):
                 )
 
     def read(self, key, fields, tags, **kwargs):
+        self.ensure_synced()
         extra_fields = kwargs.get("extra_fields")
         since = kwargs.get("since")
         order = kwargs.get("order")
@@ -318,7 +352,7 @@ class DatabaseClient(object):
         conditions = []
         for field, op, value in where:
             op = self._clean_operator(op)
-            value = self._clean_value(value)
+            value = self._clean_value(value, operator=op)
             conditions.append(f"{field} {op} {value}")
         # Add conditions (time and tags)
         if since:
@@ -326,7 +360,12 @@ class DatabaseClient(object):
             conditions.append(f"time >= '{timestamp}'")
         if tags:
             conditions.append(
-                " AND ".join(["{0} = '{1}'".format(*tag) for tag in tags.items()])
+                " AND ".join(
+                    [
+                        f"{key} = {self._format_string_value(value)}"
+                        for key, value in tags.items()
+                    ]
+                )
             )
         if conditions:
             conditions = "WHERE %s" % " AND ".join(conditions)
@@ -371,22 +410,39 @@ class DatabaseClient(object):
     def get_list_retention_policies(self):
         return self.db.get_list_retention_policies()
 
-    def delete_metric_data(self, key=None, tags=None):
+    def get_device_data_query(self, retention_policy, measurement, pk):
+        return self.queries.device_data_query.format(
+            retention_policy=retention_policy,
+            measurement=measurement,
+            pk=self._format_string_value(pk),
+        )
+
+    def delete_metric_data(self, key=None, tags=None, timestamp=None):
         """Deletes a specific metric.
 
         Deletes a metric based on the key and tags provided, you may also
-        choose to delete all metrics.
+        choose to delete all metrics. If ``timestamp`` is passed, only the
+        data written at that specific time is deleted.
         """
-        if not key and not tags:
+        if timestamp is not None:
+            self._delete_point(key=key, tags=tags, timestamp=timestamp)
+        elif not key and not tags:
             self.query("DROP SERIES FROM /.*/")
         else:
             self.delete_series(key, tags)
 
+    def _delete_point(self, key=None, tags=None, timestamp=None):
+        conditions = [f"time = {self._clean_value(self._get_timestamp(timestamp))}"]
+        for tag_key, tag_value in (tags or {}).items():
+            conditions.append(
+                f"{quote_ident(tag_key)} = {self._format_string_value(tag_value)}"
+            )
+        measurement = f"FROM {quote_ident(key)} " if key else ""
+        self.query(f'DELETE {measurement}WHERE {" AND ".join(conditions)}')
+
     @retry
     def delete_series(self, key=None, tags=None):
         self.db.delete_series(measurement=key, tags=tags)
-
-    # Chart related functions below
 
     def validate_query(self, query):
         for word in self._FORBIDDEN:
