@@ -7,3 +7,10 @@ td.original p {
 #wifisession_set-group th {
   border-top: 0 none;
 }
+#main #wifisession_set-group tr.has_original td {
+  padding-top: 1rem;
+}
+#main #wifisession_set-group th.original,
+#main #wifisession_set-group td.original {
+  padding: 0 10px;
+}
