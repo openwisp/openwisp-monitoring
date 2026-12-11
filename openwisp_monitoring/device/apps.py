@@ -48,6 +48,7 @@ class DeviceMonitoringConfig(AppConfig):
         self.connect_config_status_changed()
         self.connect_wifi_client_signals()
         self.connect_offline_device_close_wifisession()
+        self.connect_offline_device_clear_wifi_clients()
         self.connect_check_signals()
         self.device_recovery_detection()
         self.set_update_config_model()
@@ -318,6 +319,22 @@ class DeviceMonitoringConfig(AppConfig):
             sender=Metric,
             dispatch_uid="offline_device_close_session",
         )
+
+    @classmethod
+    def connect_offline_device_clear_wifi_clients(cls):
+        DeviceMonitoring = load_model("device_monitoring", "DeviceMonitoring")
+        health_status_changed.connect(
+            cls.clear_wifi_clients_on_critical,
+            sender=DeviceMonitoring,
+            dispatch_uid="offline_device_clear_wifi_clients",
+        )
+
+    @classmethod
+    def clear_wifi_clients_on_critical(cls, instance, status, **kwargs):
+        if status == "critical":
+            from .tasks import offline_device_clear_wifi_clients
+
+            offline_device_clear_wifi_clients.delay(device_id=instance.device_id)
 
     @classmethod
     def config_status_changed_receiver(cls, sender, instance, **kwargs):

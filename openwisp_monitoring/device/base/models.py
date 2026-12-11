@@ -5,6 +5,7 @@ from datetime import datetime
 
 import swapper
 from cache_memoize import cache_memoize
+from dateutil.parser import isoparse
 from dateutil.relativedelta import relativedelta
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
@@ -256,10 +257,7 @@ class AbstractDeviceData(object):
         except NotRegisteredError:
             return ""
 
-    def save_data(self, time=None):
-        """Validates and saves data to Timeseries Database."""
-        self.validate_data()
-        self._transform_data()
+    def _write_device_data(self, time=None):
         time = time or now()
         options = dict(tags={"pk": self.pk}, timestamp=time, retention_policy=SHORT_RP)
         _timeseries_write(name=self.__key, values={"data": self.json()}, **options)
@@ -275,8 +273,38 @@ class AbstractDeviceData(object):
             ],
             timeout=CACHE_TIMEOUT,
         )
+
+    def save_data(self, time=None):
+        """Validates and saves data to Timeseries Database."""
+        self.validate_data()
+        self._transform_data()
+        self._write_device_data(time=time)
         if app_settings.WIFI_SESSIONS_ENABLED:
             self.save_wifi_clients_and_sessions()
+
+    def clear_wifi_clients(self):
+        """Clears connected WiFi clients from the stored snapshot."""
+        data = self.data
+        if not data:
+            return
+        cleared = False
+        for interface in data.get("interfaces", []):
+            wireless = interface.get("wireless")
+            if wireless and wireless.get("clients"):
+                wireless["clients"] = []
+                cleared = True
+        if not cleared:
+            return
+        # Query the exact stored timestamp (including microseconds) so the
+        # updated snapshot overwrites the existing point in place instead of
+        # writing an older timestamp that a stale point could outrank.
+        q = device_data_query.format(SHORT_RP, self.__key, self.pk)
+        points = timeseries_db.get_list_query(q, precision=None)
+        timestamp_str = points[0]["time"] if points else self.data_timestamp
+        timestamp = isoparse(timestamp_str) if timestamp_str else now()
+        self.data = data
+        self.validate_data()
+        self._write_device_data(time=timestamp)
 
     def json(self, *args, **kwargs):
         return json.dumps(self.data, *args, **kwargs)

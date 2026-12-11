@@ -24,6 +24,11 @@ You can disable this feature by configuring
 You can also view open WiFi sessions of a device directly from the
 device's change admin under the "WiFi Sessions" tab.
 
+When a device transitions to the ``critical`` health state, open WiFi
+sessions are closed and the list of connected WiFi clients shown in the
+device status tab is cleared automatically while preserving the remaining
+status fields and timestamp.
+
 .. figure:: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/device-wifi-session-inline.png
     :target: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/device-wifi-session-inline.png
     :align: center

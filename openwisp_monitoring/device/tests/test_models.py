@@ -589,6 +589,57 @@ class TestDeviceData(MonitoringTestMixin, DeviceMonitoringTestCase):
         result = dd.writer._calculate_increment("wlan0", "rx_bytes", 1234.56)
         self.assertEqual(result, 1234)
 
+    # Clear queries and re-reads DeviceData immediately after writing, which is
+    # unreliable when InfluxDB uses async UDP ingestion.
+    @tag("flaky_with_udp_writes")
+    def test_clear_wifi_clients(self):
+        with self.subTest("Device without snapshot data is a no-op"):
+            empty_dd = self._create_device_data()
+            empty_dd.clear_wifi_clients()
+            self.assertIsNone(empty_dd.data)
+
+        t0 = now() - timedelta(minutes=10)
+        dd = self._create_device_data(
+            name="test-device-2",
+            mac_address="00:11:22:33:44:66",
+            organization=self._get_org(),
+        )
+        data = deepcopy(self._sample_data)
+        data["interfaces"][0]["wireless"]["bitrate"] = 54000
+        with freeze_time(t0):
+            dd.data = data
+            dd.save_data()
+
+        dd_from_db = DeviceData(pk=dd.pk)
+        initial_data = dd_from_db.data
+        original_ts = dd_from_db.data_timestamp
+        self.assertEqual(len(initial_data["interfaces"][0]["wireless"]["clients"]), 1)
+        self.assertEqual(initial_data["interfaces"][0]["wireless"]["bitrate"], 54.0)
+
+        dd_from_db.clear_wifi_clients()
+
+        for clear_cache in (False, True):
+            if clear_cache:
+                cache.clear()
+            refreshed = DeviceData(pk=dd.pk)
+            refreshed_data = refreshed.data
+            self.assertEqual(refreshed_data["interfaces"][0]["wireless"]["clients"], [])
+            self.assertEqual(
+                refreshed_data["interfaces"][0]["wireless"]["bitrate"], 54.0
+            )
+            self.assertEqual(
+                refreshed_data["general"]["local_time"],
+                self._sample_data["general"]["local_time"],
+            )
+            self.assertEqual(refreshed.data_timestamp[:19], original_ts[:19])
+
+        with self.subTest("Calling clear_wifi_clients again skips redundant writes"):
+            with patch(
+                "openwisp_monitoring.device.base.models._timeseries_write"
+            ) as mocked_write:
+                DeviceData(pk=dd.pk).clear_wifi_clients()
+                mocked_write.assert_not_called()
+
 
 class TestDeviceMonitoring(
     CreateConnectionsMixin, MonitoringTestMixin, DeviceMonitoringTestCase
@@ -1099,6 +1150,50 @@ class TestTransactionDeviceMonitoring(
         config_applied.write(1)
         dm.refresh_from_db()
         self.assertEqual(dm.status, "ok")
+
+    # Reads cleared DeviceData from InfluxDB immediately after ping.write(0),
+    # which is unreliable when InfluxDB uses async UDP ingestion.
+    @tag("flaky_with_udp_writes")
+    @patch.object(
+        app_settings,
+        "CRITICAL_DEVICE_METRICS",
+        [{"key": "ping", "field_name": "reachable"}],
+    )
+    def test_critical_status_clears_connected_wifi_clients(self):
+        dm, ping, _, _ = self._create_env()
+        dd = DeviceData(pk=dm.device.pk)
+        dd.data = deepcopy(self._sample_data)
+        dd.save_data()
+        self.assertEqual(
+            len(
+                DeviceData(pk=dm.device.pk).data["interfaces"][0]["wireless"]["clients"]
+            ),
+            1,
+        )
+
+        with transaction.atomic():
+            dm.update_status("critical")
+            transaction.set_rollback(True)
+        dm.refresh_from_db()
+        self.assertEqual(
+            len(
+                DeviceData(pk=dm.device.pk).data["interfaces"][0]["wireless"]["clients"]
+            ),
+            1,
+        )
+
+        ping.write(0)
+        dm.refresh_from_db()
+        self.assertEqual(dm.status, "critical")
+        self.assertEqual(
+            DeviceData(pk=dm.device.pk).data["interfaces"][0]["wireless"]["clients"],
+            [],
+        )
+        cache.clear()
+        self.assertEqual(
+            DeviceData(pk=dm.device.pk).data["interfaces"][0]["wireless"]["clients"],
+            [],
+        )
 
 
 class TestWifiClientSession(TestWifiClientSessionMixin, TestCase):
