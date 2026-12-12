@@ -1,7 +1,9 @@
 import json
 from copy import deepcopy
 from unittest.mock import patch
+from uuid import uuid4
 
+from dateutil.parser import isoparse
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import transaction
@@ -18,7 +20,12 @@ from ...db import timeseries_db
 from ...monitoring import settings as monitoring_settings
 from .. import settings as app_settings
 from ..signals import health_status_changed
-from ..tasks import delete_wifi_clients_and_sessions, trigger_device_critical_checks
+from ..tasks import (
+    delete_wifi_clients_and_sessions,
+    offline_device_clear_wifi_clients,
+    trigger_device_critical_checks,
+    write_device_metrics,
+)
 from ..utils import get_device_cache_key
 from . import (
     DeviceMonitoringTestCase,
@@ -589,6 +596,148 @@ class TestDeviceData(MonitoringTestMixin, DeviceMonitoringTestCase):
         result = dd.writer._calculate_increment("wlan0", "rx_bytes", 1234.56)
         self.assertEqual(result, 1234)
 
+    # Clear queries and re-reads DeviceData immediately after writing, which is
+    # unreliable when InfluxDB uses async UDP ingestion.
+    @tag("flaky_with_udp_writes")
+    def test_clear_wifi_clients(self):
+        with self.subTest("Device without snapshot data is a no-op"):
+            empty_dd = self._create_device_data()
+            empty_dd.clear_wifi_clients()
+            self.assertIsNone(empty_dd.data)
+
+        t0 = now() - timedelta(minutes=10)
+        dd = self._create_device_data(
+            name="test-device-2",
+            mac_address="00:11:22:33:44:66",
+            organization=self._get_org(),
+        )
+        data = deepcopy(self._sample_data)
+        data["interfaces"][0]["wireless"]["bitrate"] = 54000
+        with freeze_time(t0):
+            dd.data = data
+            dd.save_data()
+
+        dd_from_db = DeviceData(pk=dd.pk)
+        initial_data = dd_from_db.data
+        original_ts = dd_from_db.data_timestamp
+        self.assertEqual(len(initial_data["interfaces"][0]["wireless"]["clients"]), 1)
+        self.assertEqual(initial_data["interfaces"][0]["wireless"]["bitrate"], 54.0)
+
+        dd_from_db.clear_wifi_clients()
+
+        for clear_cache in (False, True):
+            if clear_cache:
+                cache.clear()
+            refreshed = DeviceData(pk=dd.pk)
+            refreshed_data = refreshed.data
+            self.assertEqual(refreshed_data["interfaces"][0]["wireless"]["clients"], [])
+            self.assertEqual(
+                refreshed_data["interfaces"][0]["wireless"]["bitrate"], 54.0
+            )
+            self.assertEqual(
+                refreshed_data["general"]["local_time"],
+                self._sample_data["general"]["local_time"],
+            )
+            self.assertGreater(
+                isoparse(refreshed.data_timestamp), isoparse(original_ts)
+            )
+
+        with self.subTest("Calling clear_wifi_clients again skips redundant writes"):
+            with patch(
+                "openwisp_monitoring.device.base.models._timeseries_write"
+            ) as mocked_write:
+                DeviceData(pk=dd.pk).clear_wifi_clients()
+                mocked_write.assert_not_called()
+
+        with self.subTest("Reads payload and timestamp atomically from newest point"):
+            dd_newest = self._create_device_data(
+                name="test-device-newest",
+                mac_address="00:11:22:33:44:88",
+                organization=self._get_org(),
+            )
+            newer_ts = now() - timedelta(minutes=2)
+            newer_data = deepcopy(self._sample_data)
+            newer_data["interfaces"][0]["wireless"]["bitrate"] = 108.0
+            newer_data["general"]["uptime"] = 99999
+            timeseries_db.write(
+                name="device_data",
+                values={"data": json.dumps(newer_data)},
+                tags={"pk": dd_newest.pk},
+                timestamp=newer_ts,
+                retention_policy="short",
+            )
+            # Simulate stale cache holding an older snapshot while DB holds newer_data
+            cache_key = get_device_cache_key(device=dd_newest, context="current-data")
+            stale_data = deepcopy(self._sample_data)
+            stale_data["interfaces"][0]["wireless"]["bitrate"] = 11.0
+            stale_data["general"]["uptime"] = 123
+            cache.set(
+                cache_key,
+                [
+                    {
+                        "data": json.dumps(stale_data),
+                        "time": (newer_ts - timedelta(minutes=3)).isoformat(),
+                    }
+                ],
+            )
+            DeviceData(pk=dd_newest.pk).clear_wifi_clients()
+            cache.clear()
+            refreshed = DeviceData(pk=dd_newest.pk)
+            self.assertEqual(refreshed.data["interfaces"][0]["wireless"]["clients"], [])
+            self.assertEqual(
+                refreshed.data["interfaces"][0]["wireless"]["bitrate"], 108.0
+            )
+            self.assertEqual(refreshed.data["general"]["uptime"], 99999)
+
+        with self.subTest("Deleted device task call is a no-op"):
+            offline_device_clear_wifi_clients(str(uuid4()))
+
+        with self.subTest(
+            "Out-of-order async timeseries write does not restore clients"
+        ):
+            dd_async = self._create_device_data(
+                name="test-device-async",
+                mac_address="00:11:22:33:44:77",
+                organization=self._get_org(),
+            )
+            # Persist an older baseline snapshot in InfluxDB before deferring a newer write
+            earlier_data = deepcopy(self._sample_data)
+            earlier_data["interfaces"][0]["wireless"]["bitrate"] = 11.0
+            dd_async.data = earlier_data
+            dd_async.save_data(time=now() - timedelta(minutes=2))
+
+            queued_writes = []
+            async_ts = now() - timedelta(seconds=5)
+            async_data = deepcopy(self._sample_data)
+            async_data["interfaces"][0]["wireless"]["bitrate"] = 54000
+
+            def capture_write(name, values, **kwargs):
+                queued_writes.append((name, values, kwargs))
+
+            with patch(
+                "openwisp_monitoring.device.base.models._timeseries_write",
+                side_effect=capture_write,
+            ):
+                dd_async.data = async_data
+                dd_async.save_data(time=async_ts)
+
+            self.assertEqual(len(queued_writes), 1)
+            DeviceData(pk=dd_async.pk).clear_wifi_clients()
+            # Replay the pre-offline async write after clear_wifi_clients() completed
+            name, values, kwargs = queued_writes[0]
+            timeseries_db.write(name, values, **kwargs)
+
+            for clear_cache in (False, True):
+                if clear_cache:
+                    cache.clear()
+                refreshed = DeviceData(pk=dd_async.pk)
+                self.assertEqual(
+                    refreshed.data["interfaces"][0]["wireless"]["clients"], []
+                )
+                self.assertEqual(
+                    refreshed.data["interfaces"][0]["wireless"]["bitrate"], 54.0
+                )
+
 
 class TestDeviceMonitoring(
     CreateConnectionsMixin, MonitoringTestMixin, DeviceMonitoringTestCase
@@ -1099,6 +1248,93 @@ class TestTransactionDeviceMonitoring(
         config_applied.write(1)
         dm.refresh_from_db()
         self.assertEqual(dm.status, "ok")
+
+    # Reads cleared DeviceData from InfluxDB immediately after ping.write(0),
+    # which is unreliable when InfluxDB uses async UDP ingestion.
+    @tag("flaky_with_udp_writes")
+    @patch.object(
+        app_settings,
+        "CRITICAL_DEVICE_METRICS",
+        [{"key": "ping", "field_name": "reachable"}],
+    )
+    def test_critical_status_clears_connected_wifi_clients(self):
+        dm, ping, _, _ = self._create_env()
+        dd = DeviceData(pk=dm.device.pk)
+        dd.data = deepcopy(self._sample_data)
+        dd.save_data()
+        self.assertEqual(
+            len(
+                DeviceData(pk=dm.device.pk).data["interfaces"][0]["wireless"]["clients"]
+            ),
+            1,
+        )
+
+        with transaction.atomic():
+            dm.update_status("critical")
+            transaction.set_rollback(True)
+        dm.refresh_from_db()
+        self.assertEqual(
+            len(
+                DeviceData(pk=dm.device.pk).data["interfaces"][0]["wireless"]["clients"]
+            ),
+            1,
+        )
+
+        ping.write(0)
+        dm.refresh_from_db()
+        self.assertEqual(dm.status, "critical")
+        self.assertEqual(
+            DeviceData(pk=dm.device.pk).data["interfaces"][0]["wireless"]["clients"],
+            [],
+        )
+        cache.clear()
+        self.assertEqual(
+            DeviceData(pk=dm.device.pk).data["interfaces"][0]["wireless"]["clients"],
+            [],
+        )
+
+    @tag("flaky_with_udp_writes")
+    @patch.object(
+        app_settings,
+        "CRITICAL_DEVICE_METRICS",
+        [{"key": "ping", "field_name": "reachable"}],
+    )
+    def test_delayed_write_device_metrics_after_critical_clears_clients(self):
+        dm, ping, _, _ = self._create_env()
+        pre_offline_time = (
+            (now() - timedelta(seconds=30))
+            .astimezone(DeviceData._to_utc_datetime(now()).tzinfo)
+            .strftime("%d-%m-%Y_%H:%M:%S.%f")
+        )
+        ping.write(0)
+        dm.refresh_from_db()
+        self.assertEqual(dm.status, "critical")
+
+        # Simulate a queued write_device_metrics task from before offline arrival
+        write_device_metrics(
+            str(dm.device.pk),
+            deepcopy(self._sample_data),
+            time=pre_offline_time,
+        )
+        # Also verify direct save_data() with a naive pre-offline timestamp
+        dd_direct = DeviceData(pk=dm.device.pk)
+        dd_direct.data = deepcopy(self._sample_data)
+        dd_direct.save_data(time=(now() - timedelta(seconds=30)).replace(tzinfo=None))
+        for clear_cache in (False, True):
+            if clear_cache:
+                cache.clear()
+            self.assertEqual(
+                DeviceData(pk=dm.device.pk).data["interfaces"][0]["wireless"][
+                    "clients"
+                ],
+                [],
+            )
+        self.assertEqual(
+            WifiSession.objects.filter(
+                device=dm.device, stop_time__isnull=True
+            ).count(),
+            0,
+        )
 
 
 class TestWifiClientSession(TestWifiClientSessionMixin, TestCase):

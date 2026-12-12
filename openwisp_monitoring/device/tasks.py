@@ -81,6 +81,16 @@ def offline_device_close_session(device_id):
 
 
 @shared_task(base=OpenwispCeleryTask)
+def offline_device_clear_wifi_clients(device_id):
+    DeviceData = load_model("device_monitoring", "DeviceData")
+    try:
+        device_data = DeviceData.objects.only("id").get(pk=device_id)
+    except ObjectDoesNotExist:
+        return
+    device_data.clear_wifi_clients()
+
+
+@shared_task(base=OpenwispCeleryTask)
 def write_device_metrics(pk, data, time=None, current=False):
     DeviceData = load_model("device_monitoring", "DeviceData")
     try:

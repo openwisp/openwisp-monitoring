@@ -405,6 +405,22 @@ class TestAdmin(
         self.assertEqual(r1.status_code, 200)
         self.assertContains(r1, "00:ee:ad:34:f5:3b")
 
+    def test_wifi_clients_cleared_when_device_offline(self):
+        dd = self.create_test_data(no_resources=True)
+        url = reverse(f"admin:{self.config_app_label}_device_change", args=[dd.id])
+        r1 = self.client.get(url, follow=True)
+        self.assertContains(r1, "Associated clients")
+        self.assertContains(r1, '<table class="wifi-clients">')
+
+        with self.captureOnCommitCallbacks(execute=True):
+            DeviceData.objects.get(pk=dd.pk).monitoring.update_status("critical")
+
+        r2 = self.client.get(url, follow=True)
+        self.assertEqual(r2.status_code, 200)
+        self.assertNotContains(r2, "Associated clients")
+        self.assertNotContains(r2, '<table class="wifi-clients">')
+        self.assertContains(r2, "Status")
+
     def test_interface_properties_admin(self):
         dd = self.create_test_data(no_resources=True)
         url = reverse(f"admin:{self.config_app_label}_device_change", args=[dd.id])

@@ -66,6 +66,9 @@ class DeviceDataWriter(object):
         else:
             time = timezone.now()
         self._init_previous_data()
+        if self.device_data._is_stale_for_offline_device(data, time):
+            data = deepcopy(data)
+            self.device_data._strip_wifi_clients(data)
         self.device_data.data = data
         # saves raw device data
         self.device_data.save_data()
