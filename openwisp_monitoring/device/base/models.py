@@ -258,7 +258,7 @@ class AbstractDeviceData(object):
             return ""
 
     def _write_device_data(self, time=None):
-        time = time or now()
+        time = self._to_utc_datetime(time) if time else now()
         options = dict(tags={"pk": self.pk}, timestamp=time, retention_policy=SHORT_RP)
         _timeseries_write(name=self.__key, values={"data": self.json()}, **options)
         cache_key = get_device_cache_key(device=self, context="current-data")
@@ -275,20 +275,9 @@ class AbstractDeviceData(object):
         )
 
     @staticmethod
-    def _has_wifi_clients(data):
-        if not data:
-            return False
-        return any(
-            (iface.get("wireless") or {}).get("clients")
-            for iface in data.get("interfaces", [])
-        )
-
-    @staticmethod
     def _strip_wifi_clients(data):
-        if not data:
-            return False
         cleared = False
-        for interface in data.get("interfaces", []):
+        for interface in (data or {}).get("interfaces", []):
             wireless = interface.get("wireless")
             if wireless and wireless.get("clients"):
                 wireless["clients"] = []
@@ -298,19 +287,22 @@ class AbstractDeviceData(object):
     @staticmethod
     def _to_utc_datetime(value):
         dt = isoparse(value) if isinstance(value, str) else value
-        if is_naive(dt):
-            return make_aware(dt, tz("UTC"))
-        return dt.astimezone(tz("UTC"))
+        return make_aware(dt, tz("UTC")) if is_naive(dt) else dt.astimezone(tz("UTC"))
 
-    def _is_stale_for_offline_device(self, snapshot_time):
-        if snapshot_time is None:
+    def _is_stale_for_offline_device(self, data, snapshot_time):
+        if not snapshot_time or not any(
+            (iface.get("wireless") or {}).get("clients")
+            for iface in (data or {}).get("interfaces", [])
+        ):
             return False
         offline_at = cache.get(
             get_device_cache_key(device=self, context="wifi-clients-cleared-at")
         )
-        if not offline_at:
-            return False
-        return self._to_utc_datetime(snapshot_time) <= self._to_utc_datetime(offline_at)
+        return bool(
+            offline_at
+            and self._to_utc_datetime(snapshot_time)
+            <= self._to_utc_datetime(offline_at)
+        )
 
     def _get_latest_snapshot_point(self):
         q = device_data_query.format(SHORT_RP, self.__key, self.pk)
@@ -329,11 +321,7 @@ class AbstractDeviceData(object):
 
     def save_data(self, time=None):
         """Validates and saves data to Timeseries Database."""
-        if (
-            time is not None
-            and self._has_wifi_clients(self.data)
-            and self._is_stale_for_offline_device(time)
-        ):
+        if self._is_stale_for_offline_device(self.data, time):
             self._strip_wifi_clients(self.data)
         self.validate_data()
         self._transform_data()
