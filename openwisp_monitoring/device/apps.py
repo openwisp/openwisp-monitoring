@@ -331,10 +331,18 @@ class DeviceMonitoringConfig(AppConfig):
 
     @classmethod
     def clear_wifi_clients_on_critical(cls, instance, status, **kwargs):
+        from .utils import get_device_cache_key
+
+        cache_key = get_device_cache_key(
+            device=instance.device, context="wifi-clients-cleared-at"
+        )
         if status == "critical":
             from .tasks import offline_device_clear_wifi_clients
 
+            cache.set(cache_key, instance.modified.isoformat(), timeout=None)
             offline_device_clear_wifi_clients.delay(device_id=instance.device_id)
+        else:
+            cache.delete(cache_key)
 
     @classmethod
     def config_status_changed_receiver(cls, sender, instance, **kwargs):

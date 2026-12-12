@@ -1,7 +1,7 @@
 import json
 import random
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import swapper
 from cache_memoize import cache_memoize
@@ -13,7 +13,7 @@ from django.db import models, transaction
 from django.db.models.signals import post_delete
 from django.dispatch import receiver
 from django.utils.module_loading import import_string
-from django.utils.timezone import now
+from django.utils.timezone import is_naive, make_aware, now
 from django.utils.translation import gettext_lazy as _
 from jsonschema import draft7_format_checker, validate
 from jsonschema.exceptions import ValidationError as SchemaError
@@ -268,14 +268,73 @@ class AbstractDeviceData(object):
             [
                 {
                     "data": self.json(),
-                    "time": time.astimezone(tz=tz("UTC")).isoformat(timespec="seconds"),
+                    "time": time.astimezone(tz=tz("UTC")).isoformat(),
                 }
             ],
             timeout=CACHE_TIMEOUT,
         )
 
+    @staticmethod
+    def _has_wifi_clients(data):
+        if not data:
+            return False
+        return any(
+            (iface.get("wireless") or {}).get("clients")
+            for iface in data.get("interfaces", [])
+        )
+
+    @staticmethod
+    def _strip_wifi_clients(data):
+        if not data:
+            return False
+        cleared = False
+        for interface in data.get("interfaces", []):
+            wireless = interface.get("wireless")
+            if wireless and wireless.get("clients"):
+                wireless["clients"] = []
+                cleared = True
+        return cleared
+
+    @staticmethod
+    def _to_utc_datetime(value):
+        dt = isoparse(value) if isinstance(value, str) else value
+        if is_naive(dt):
+            return make_aware(dt, tz("UTC"))
+        return dt.astimezone(tz("UTC"))
+
+    def _is_stale_for_offline_device(self, snapshot_time):
+        if snapshot_time is None:
+            return False
+        offline_at = cache.get(
+            get_device_cache_key(device=self, context="wifi-clients-cleared-at")
+        )
+        if not offline_at:
+            return False
+        return self._to_utc_datetime(snapshot_time) <= self._to_utc_datetime(offline_at)
+
+    def _get_latest_snapshot_point(self):
+        q = device_data_query.format(SHORT_RP, self.__key, self.pk)
+        cache_key = get_device_cache_key(device=self, context="current-data")
+        db_points = timeseries_db.get_list_query(q, precision=None)
+        cache_points = cache.get(cache_key)
+        db_point = db_points[0] if db_points else None
+        cache_point = cache_points[0] if cache_points else None
+        if db_point and cache_point:
+            if self._to_utc_datetime(cache_point["time"]) > self._to_utc_datetime(
+                db_point["time"]
+            ):
+                return cache_point
+            return db_point
+        return db_point or cache_point
+
     def save_data(self, time=None):
         """Validates and saves data to Timeseries Database."""
+        if (
+            time is not None
+            and self._has_wifi_clients(self.data)
+            and self._is_stale_for_offline_device(time)
+        ):
+            self._strip_wifi_clients(self.data)
         self.validate_data()
         self._transform_data()
         self._write_device_data(time=time)
@@ -284,27 +343,22 @@ class AbstractDeviceData(object):
 
     def clear_wifi_clients(self):
         """Clears connected WiFi clients from the stored snapshot."""
-        data = self.data
-        if not data:
+        point = self._get_latest_snapshot_point()
+        if not point:
             return
-        cleared = False
-        for interface in data.get("interfaces", []):
-            wireless = interface.get("wireless")
-            if wireless and wireless.get("clients"):
-                wireless["clients"] = []
-                cleared = True
-        if not cleared:
+        data = json.loads(point["data"])
+        if not self._strip_wifi_clients(data):
             return
-        # Query the exact stored timestamp (including microseconds) so the
-        # updated snapshot overwrites the existing point in place instead of
-        # writing an older timestamp that a stale point could outrank.
-        q = device_data_query.format(SHORT_RP, self.__key, self.pk)
-        points = timeseries_db.get_list_query(q, precision=None)
-        timestamp_str = points[0]["time"] if points else self.data_timestamp
-        timestamp = isoparse(timestamp_str) if timestamp_str else now()
+        snapshot_ts = self._to_utc_datetime(point["time"])
+        # Advance past both the snapshot timestamp and current time so an older
+        # in-flight async write cannot overwrite or outrank the cleared snapshot.
+        clear_time = max(
+            self._to_utc_datetime(now()),
+            snapshot_ts + timedelta(microseconds=1),
+        )
         self.data = data
         self.validate_data()
-        self._write_device_data(time=timestamp)
+        self._write_device_data(time=clear_time)
 
     def json(self, *args, **kwargs):
         return json.dumps(self.data, *args, **kwargs)
