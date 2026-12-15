@@ -708,13 +708,17 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         with self.subTest("365d is the largest supported range"):
             r = self.client.get(f"{url}&time=365d")
             self.assertEqual(r.status_code, 200)
-        for time in ("366d", "5000d"):
+        for time in ("366d", "5000d", "%2B5000d", "5_000d"):
             with self.subTest(time=time):
                 r = self.client.get(f"{url}&time={time}")
                 self.assertEqual(r.status_code, 400)
                 self.assertIn(
                     "The date range shouldn't be greater than 365 days", r.data
                 )
+        for time in ("abcd", "5000dd"):
+            with self.subTest(time=time):
+                r = self.client.get(f"{url}&time={time}")
+                self.assertEqual(r.status_code, 400)
 
     @tag("flaky_with_udp_writes")
     def test_get_device_metrics_csv(self):

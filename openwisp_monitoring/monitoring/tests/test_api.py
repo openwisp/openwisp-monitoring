@@ -691,12 +691,13 @@ class TestDashboardTimeseriesView(
             response = self.client.get(path, {"time": "365d"})
             self.assertEqual(response.status_code, 200)
 
-        with self.subTest("Test with group time greater than 365 days"):
-            response = self.client.get(path, {"time": "366d"})
-            self.assertEqual(response.status_code, 400)
-            self.assertIn(
-                "The date range shouldn't be greater than 365 days", response.data
-            )
+        for time in ("366d", "+5000d", "5_000d"):
+            with self.subTest("Test with group time greater than 365 days", time=time):
+                response = self.client.get(path, {"time": time})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(
+                    "The date range shouldn't be greater than 365 days", response.data
+                )
 
     def test_organizations_list(self):
         path = reverse("monitoring_general:api_dashboard_timeseries")

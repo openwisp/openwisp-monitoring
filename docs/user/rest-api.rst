@@ -92,8 +92,9 @@ multi-tenancy and allows filtering monitoring data by
     ``YYYY-MM-DD H:M:S``, otherwise 400 Bad Response will be returned.
 
     The requested time frame cannot exceed 365 days, whether it is
-    specified with ``time`` or with ``start`` and ``end``, otherwise 400
-    Bad Response will be returned.
+    specified with ``time`` or with ``start`` and ``end`` (a custom range
+    is measured in whole days), otherwise 400 Bad Response will be
+    returned.
 
 Retrieve Device Charts and Device Status Data
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

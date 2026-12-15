@@ -72,9 +72,13 @@ class MonitoringApiViewMixin:
             custom_days = (end_datetime - start_datetime).days
             if custom_days:
                 time = f"{custom_days}d"
-        days = time[:-1] if time.endswith("d") else ""
-        if days.isdigit() and int(days) > MAX_RANGE_DAYS:
-            raise ValidationError(RANGE_TOO_LARGE)
+        if time.endswith("d"):
+            try:
+                days = int(time[:-1])
+            except ValueError:
+                raise ValidationError("Time range not supported")
+            if days > MAX_RANGE_DAYS:
+                raise ValidationError(RANGE_TOO_LARGE)
         if time not in Chart._get_group_map(time).keys():
             raise ValidationError("Time range not supported")
         charts = self._get_charts(request, *args, **kwargs)
