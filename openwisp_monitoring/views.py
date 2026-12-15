@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 
 Chart = load_model("monitoring", "Chart")
 
+MAX_RANGE_DAYS = 365
+RANGE_TOO_LARGE = f"The date range shouldn't be greater than {MAX_RANGE_DAYS} days"
+
 
 class MonitoringApiViewMixin:
     def _get_charts(self, request, *args, **kwargs):
@@ -37,8 +40,8 @@ class MonitoringApiViewMixin:
             raise ValidationError(
                 "Incorrect custom date format, should be YYYY-MM-DD H:M:S"
             )
-        if (end - start).days > 365:
-            raise ValidationError("The date range shouldn't be greater than 365 days")
+        if (end - start).days > MAX_RANGE_DAYS:
+            raise ValidationError(RANGE_TOO_LARGE)
         if start > end:
             raise ValidationError("start_date cannot be greater than end_date")
         now_tz = datetime.now(tz=timezone(tmz)).strftime("%Y-%m-%d %H:%M:%S")
@@ -69,6 +72,9 @@ class MonitoringApiViewMixin:
             custom_days = (end_datetime - start_datetime).days
             if custom_days:
                 time = f"{custom_days}d"
+        days = time[:-1] if time.endswith("d") else ""
+        if days.isdigit() and int(days) > MAX_RANGE_DAYS:
+            raise ValidationError(RANGE_TOO_LARGE)
         if time not in Chart._get_group_map(time).keys():
             raise ValidationError("Time range not supported")
         charts = self._get_charts(request, *args, **kwargs)
