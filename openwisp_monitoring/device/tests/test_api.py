@@ -1833,6 +1833,102 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         response = self.client.get(url, {"is_healthy": "false"})
         self.assertEqual(response.status_code, 403)
 
+    def _create_two_org_devices(self):
+        org1 = self._create_org(name="org1")
+        org2 = self._create_org(name="org2")
+        device1 = self._create_device(
+            name="device1", mac_address="00:00:00:00:00:01", organization=org1
+        )
+        device2 = self._create_device(
+            name="device2", mac_address="00:00:00:00:00:02", organization=org2
+        )
+        return device1, device2
+
+    def test_disk_fallback_does_not_block_later_readings(self):
+        device1, device2 = self._create_two_org_devices()
+        empty_disk_data = {
+            "type": "DeviceMonitoring",
+            "resources": {"disk": []},
+        }
+        normal_disk_data = {
+            "type": "DeviceMonitoring",
+            "resources": {
+                "disk": [
+                    {
+                        "mount_point": "/",
+                        "filesystem": "/dev/root",
+                        "used_bytes": 18792,
+                        "available_bytes": 233984,
+                        "used_percent": 7,
+                        "size_bytes": 258016,
+                    }
+                ]
+            },
+        }
+        r2 = self._post_data(device2.id, device2.key, empty_disk_data)
+        self.assertEqual(r2.status_code, 200)
+        r1 = self._post_data(device1.id, device1.key, normal_disk_data)
+        self.assertEqual(r1.status_code, 200)
+
+        m2 = self.metric_queryset.get(key="disk", object_id=device2.pk)
+        points2 = self._read_metric(m2, order="-time")
+        self.assertEqual(len(points2), 1)
+        self.assertEqual(points2[0]["used_disk"], 100.0)
+
+        m1 = self.metric_queryset.get(key="disk", object_id=device1.pk)
+        points1 = self._read_metric(m1, order="-time")
+        self.assertEqual(len(points1), 1)
+        self.assertAlmostEqual(points1[0]["used_disk"], 100 * 18792 / 258016)
+
+    def test_memory_byte_counts_round_trip_as_integers(self):
+        device1, device2 = self._create_two_org_devices()
+        float_memory_data = {
+            "type": "DeviceMonitoring",
+            "resources": {
+                "memory": {
+                    "total": 4000.0,
+                    "free": 1000.0,
+                    "buffered": 1000.0,
+                    "shared": 1000.0,
+                    "cached": 1000.0,
+                    "available": 1000.0,
+                }
+            },
+        }
+        int_memory_data = {
+            "type": "DeviceMonitoring",
+            "resources": {
+                "memory": {
+                    "total": 4000,
+                    "free": 1000,
+                    "buffered": 1000,
+                    "shared": 1000,
+                    "cached": 1000,
+                    "available": 1000,
+                }
+            },
+        }
+        r1 = self._post_data(device1.id, device1.key, float_memory_data)
+        self.assertEqual(r1.status_code, 200)
+        r2 = self._post_data(device2.id, device2.key, int_memory_data)
+        self.assertEqual(r2.status_code, 200)
+
+        expected_fields = {
+            "total_memory": 4000,
+            "free_memory": 1000,
+            "buffered_memory": 1000,
+            "shared_memory": 1000,
+            "cached_memory": 1000,
+            "available_memory": 1000,
+        }
+        for device in (device1, device2):
+            metric = self.metric_queryset.get(key="memory", object_id=device.pk)
+            points = self._read_metric(metric, order="-time", extra_fields="*")
+            self.assertEqual(len(points), 1)
+            for field, expected in expected_fields.items():
+                self.assertIs(type(points[0][field]), int)
+                self.assertEqual(points[0][field], expected)
+
 
 class TestGeoApi(TestGeoMixin, AuthenticationMixin, DeviceMonitoringTestCase):
     location_model = Location
