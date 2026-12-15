@@ -383,7 +383,9 @@ class TestCharts(TestMonitoringMixin, TestCase):
     @tag("flaky_with_udp_writes")
     def test_iperf3_summaries_and_date_range(self):
         metric = self._create_object_metric(name="iperf3", configuration="iperf3")
-        current_time = now()
+        current_time = now().replace(microsecond=0)
+        start = current_time - timedelta(days=3)
+        end = current_time - timedelta(days=1)
         fields = {
             "sent_bps_tcp": 2000000000,
             "sent_bps_udp": 2000000000,
@@ -395,9 +397,12 @@ class TestCharts(TestMonitoringMixin, TestCase):
             "total_packets": 2,
             "lost_percent": 2,
         }
-        metric.write(1, extra_values=fields, time=current_time - timedelta(days=2))
+        metric.write(1, extra_values=fields, time=start)
+        metric.write(1, extra_values=fields, time=end)
         metric.write(
-            1, extra_values={k: v * 5 for k, v in fields.items()}, time=current_time
+            1,
+            extra_values={k: v * 5 for k, v in fields.items()},
+            time=end + timedelta(seconds=1),
         )
         cases = {
             "bandwidth": (
@@ -423,16 +428,21 @@ class TestCharts(TestMonitoringMixin, TestCase):
                 )
                 data = self._read_chart(
                     chart,
-                    start_date=(current_time - timedelta(days=3)).isoformat(),
-                    end_date=(current_time - timedelta(days=1)).isoformat(),
+                    start_date=start.isoformat(),
+                    end_date=end.isoformat(),
                 )
-                self.assertEqual(data["summary"], {key: 2 for key in keys})
+                expected = 4 if name == "transfer" else 2
+                self.assertEqual(data["summary"], {key: expected for key in keys})
                 for key, values in data["traces"]:
                     self.assertIn(key, keys)
                     self.assertEqual(
-                        [value for value in values if value is not None], [2]
+                        [value for value in values if value is not None], [2, 2]
                     )
                 self.assertEqual(chart.summary_labels, labels)
-                data = self._read_chart(chart)
-                expected = 12 if name == "transfer" else 6
+                with patch(
+                    "openwisp_monitoring.monitoring.base.models.timezone.now",
+                    return_value=current_time,
+                ):
+                    data = self._read_chart(chart)
+                expected = 14 if name == "transfer" else 4.67
                 self.assertEqual(data["summary"], {key: expected for key in keys})
