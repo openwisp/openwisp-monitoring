@@ -419,7 +419,7 @@ DEFAULT_METRICS = {
                 "description": _(
                     "Disk usage in percentage, calculated using all the available partitions."
                 ),
-                "summary_labels": [_("Disk Usage")],
+                "summary_labels": [_("Average Disk Usage")],
                 "unit": "%",
                 "colors": [DEFAULT_COLORS[9]],
                 "order": 270,
@@ -474,7 +474,7 @@ DEFAULT_METRICS = {
                 "type": "scatter",
                 "title": _("Memory Usage"),
                 "description": _("Percentage of memory (RAM) being used."),
-                "summary_labels": [_("Memory Usage")],
+                "summary_labels": [_("Average Memory Usage")],
                 "unit": "%",
                 "colors": [DEFAULT_COLORS[4]],
                 "order": 250,
@@ -524,7 +524,7 @@ DEFAULT_METRICS = {
                     "Average CPU load, measured using the Linux load averages, "
                     "taking into account the number of available CPUs."
                 ),
-                "summary_labels": [_("CPU Load")],
+                "summary_labels": [_("Average CPU Load")],
                 "unit": "%",
                 "colors": [DEFAULT_COLORS[-3]],
                 "order": 260,

@@ -583,6 +583,9 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
             self.assertEqual(charts[4]["title"], "Memory Usage")
             self.assertEqual(charts[5]["title"], "CPU Load")
             self.assertEqual(charts[6]["title"], "Disk Usage")
+            self.assertEqual(charts[4]["summary_labels"], ["Average Memory Usage"])
+            self.assertEqual(charts[5]["summary_labels"], ["Average CPU Load"])
+            self.assertEqual(charts[6]["summary_labels"], ["Average Disk Usage"])
 
     def test_get_device_metrics_list_200(self):
         dd1 = self.create_test_data()
