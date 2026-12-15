@@ -379,3 +379,60 @@ class TestCharts(TestMonitoringMixin, TestCase):
             self.assertDictEqual(
                 DEFAULT_DASHBOARD_TRAFFIC_CHART, {"__all__": ["wan", "eth1", "eth0_2"]}
             )
+
+    @tag("flaky_with_udp_writes")
+    def test_iperf3_summaries_and_date_range(self):
+        metric = self._create_object_metric(name="iperf3", configuration="iperf3")
+        current_time = now()
+        fields = {
+            "sent_bps_tcp": 2000000000,
+            "sent_bps_udp": 2000000000,
+            "sent_bytes_tcp": 2000000000,
+            "sent_bytes_udp": 2000000000,
+            "retransmits": 2,
+            "jitter": 2,
+            "lost_packets": 2,
+            "total_packets": 2,
+            "lost_percent": 2,
+        }
+        metric.write(1, extra_values=fields, time=current_time - timedelta(days=2))
+        metric.write(
+            1, extra_values={k: v * 5 for k, v in fields.items()}, time=current_time
+        )
+        cases = {
+            "bandwidth": (
+                ["Average TCP bitrate", "Average UDP bitrate"],
+                ["TCP", "UDP"],
+            ),
+            "transfer": (
+                ["Total TCP transferred data", "Total UDP transferred data"],
+                ["TCP", "UDP"],
+            ),
+            "retransmits": (["Average retransmits"], ["retransmits"]),
+            "jitter": (["Average jitter"], ["jitter"]),
+            "datagram": (
+                ["Average lost datagrams", "Average total datagrams"],
+                ["lost_datagram", "total_datagram"],
+            ),
+            "datagram_loss": (["Average datagram loss"], ["datagram_loss"]),
+        }
+        for name, (labels, keys) in cases.items():
+            with self.subTest(chart=name):
+                chart = self._create_chart(
+                    metric=metric, test_data=False, configuration=name
+                )
+                data = self._read_chart(
+                    chart,
+                    start_date=(current_time - timedelta(days=3)).isoformat(),
+                    end_date=(current_time - timedelta(days=1)).isoformat(),
+                )
+                self.assertEqual(data["summary"], {key: 2 for key in keys})
+                for key, values in data["traces"]:
+                    self.assertIn(key, keys)
+                    self.assertEqual(
+                        [value for value in values if value is not None], [2]
+                    )
+                self.assertEqual(chart.summary_labels, labels)
+                data = self._read_chart(chart)
+                expected = 12 if name == "transfer" else 6
+                self.assertEqual(data["summary"], {key: expected for key in keys})
