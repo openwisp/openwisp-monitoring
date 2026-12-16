@@ -88,23 +88,18 @@ def offline_device_close_session(device_id):
 @shared_task(base=OpenwispCeleryTask)
 def write_device_metrics(pk, data, time=None, current=False):
     DeviceData = load_model("device_monitoring", "DeviceData")
-    try:
-        device_data = DeviceData.objects.select_related(
-            "organization", "devicelocation"
-        ).get(pk=pk)
-    except DeviceData.DoesNotExist:
+    # Cached device data may predate deactivation or organization disabling.
+    if not DeviceData.filter_operational(DeviceData.objects.filter(pk=pk)).exists():
         return
-    if not device_data.is_operational():
+    try:
+        device_data = DeviceData.get_devicedata(pk)
+    except DeviceData.DoesNotExist:
         return
     device_data.writer.write(data, time, current)
 
 
 @shared_task(base=OpenwispCeleryTask)
 def handle_disabled_organization(organization_id):
-    from .api.views import DeviceMetricView
-
-    Device = load_model("config", "Device")
-    DeviceData = load_model("device_monitoring", "DeviceData")
     DeviceMonitoring = load_model("device_monitoring", "DeviceMonitoring")
     Organization = load_model("openwisp_users", "Organization")
     # The organization may have been re-enabled while this task was queued.
@@ -113,6 +108,17 @@ def handle_disabled_organization(organization_id):
         if app_settings.WIFI_SESSIONS_ENABLED:
             WifiSession = load_model("device_monitoring", "WifiSession")
             WifiSession.close_organization_sessions(organization_id)
+    invalidate_organization_device_cache(organization_id)
+
+
+@shared_task(base=OpenwispCeleryTask)
+def invalidate_organization_device_cache(organization_id):
+    from .api.views import DeviceMetricView
+
+    Device = load_model("config", "Device")
+    DeviceData = load_model("device_monitoring", "DeviceData")
+    # A cached disabled organization would otherwise keep rejecting metrics
+    # after it is enabled, even if its device was never deactivated.
     for device in (
         Device.objects.filter(organization_id=organization_id).only("id").iterator()
     ):

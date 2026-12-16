@@ -987,6 +987,39 @@ class TestDeviceMonitoring(
                 "A healthy ping did not restore the status after reactivation.",
             )
 
+    @patch("openwisp_monitoring.device.writer.DeviceDataWriter.write")
+    def test_write_device_metrics_reuses_cached_device(self, write):
+        device = self._create_device(organization=self._create_org())
+        DeviceData.get_devicedata(str(device.pk))
+        with patch.object(
+            DeviceData, "get_devicedata", wraps=DeviceData.get_devicedata
+        ) as get_device:
+            with self.assertNumQueries(1):
+                write_device_metrics(str(device.pk), self._sample_data)
+        get_device.assert_called_once_with(str(device.pk))
+        write.assert_called_once()
+
+    @patch("openwisp_monitoring.device.writer.DeviceDataWriter.write")
+    def test_write_device_metrics_rechecks_cached_device(self, write):
+        organization = self._create_org()
+        device = self._create_device(organization=organization)
+        DeviceData.get_devicedata(str(device.pk))
+
+        with self.subTest("organization disabled before the cached task runs"):
+            organization.__class__.objects.filter(pk=organization.pk).update(
+                is_active=False
+            )
+            write_device_metrics(str(device.pk), self._sample_data)
+            write.assert_not_called()
+
+        with self.subTest("device deactivated before the cached task runs"):
+            organization.__class__.objects.filter(pk=organization.pk).update(
+                is_active=True
+            )
+            device.__class__.objects.filter(pk=device.pk).update(_is_deactivated=True)
+            write_device_metrics(str(device.pk), self._sample_data)
+            write.assert_not_called()
+
 
 class TestTransactionDeviceMonitoring(
     CreateConnectionsMixin, MonitoringTestMixin, DeviceMonitoringTransactionTestcase
@@ -1169,13 +1202,17 @@ class TestTransactionDeviceMonitoring(
             patch(
                 "openwisp_monitoring.device.tasks.handle_disabled_organization.delay"
             ) as mocked_delay,
-            patch.object(device.__class__, "deactivate"),
+            # Keep the device active to exercise the queued cleanup race.
+            patch.object(device.__class__, "deactivate") as mocked_deactivate,
         ):
             org.is_active = False
             org.save(update_fields=["is_active"])
+            mocked_deactivate.assert_called_once()
+            mocked_deactivate.reset_mock()
             org.is_active = True
             org.save(update_fields=["is_active"])
         mocked_delay.assert_called_once_with(str(org.pk))
+        mocked_deactivate.assert_not_called()
         handle_disabled_organization(str(org.pk))
         device_monitoring.refresh_from_db()
         device.refresh_from_db()
@@ -1186,9 +1223,9 @@ class TestTransactionDeviceMonitoring(
         self.assertEqual(device.management_ip, "10.10.0.5")
         self.assertEqual(ping.is_healthy, True)
         self.assertEqual(wifi_session.stop_time, None)
-        mocked_dd_cache.assert_called_once()
+        self.assertEqual(mocked_dd_cache.call_count, 2)
         self.assertEqual(mocked_dd_cache.call_args.args[0].pk, device.pk)
-        mocked_view_cache.assert_called_once()
+        self.assertEqual(mocked_view_cache.call_count, 2)
         self.assertEqual(mocked_view_cache.call_args.args[0].pk, device.pk)
 
     @patch("openwisp_monitoring.device.tasks.perform_check.delay")
@@ -1260,6 +1297,43 @@ class TestTransactionDeviceMonitoring(
         config_applied.write(1)
         dm.refresh_from_db()
         self.assertEqual(dm.status, "ok")
+
+    def test_disabled_organization_cleanup_preserves_other_organization(self):
+        monitoring, ping, _, _ = self._create_env()
+        device = monitoring.device
+        device.management_ip = "10.10.0.5"
+        device.save()
+        other_org = self._create_org(name="other organization")
+        other_device = self._create_device(
+            name="other-device",
+            mac_address="00:11:22:33:44:66",
+            organization=other_org,
+        )
+        other_device.management_ip = "10.10.0.6"
+        other_device.save()
+        other_monitoring = other_device.monitoring
+        other_monitoring.update_status("ok")
+        other_metric = self._create_object_metric(
+            name="other metric", content_object=other_device, is_healthy=True
+        )
+        device.organization.__class__.objects.filter(pk=device.organization_id).update(
+            is_active=False
+        )
+        with self.assertNumQueries(10):
+            handle_disabled_organization(str(device.organization_id))
+
+        monitoring.refresh_from_db()
+        device.refresh_from_db()
+        ping.refresh_from_db()
+        other_monitoring.refresh_from_db()
+        other_device.refresh_from_db()
+        other_metric.refresh_from_db()
+        self.assertEqual(monitoring.status, "unknown")
+        self.assertEqual(device.management_ip, None)
+        self.assertEqual(ping.is_healthy, None)
+        self.assertEqual(other_monitoring.status, "ok")
+        self.assertEqual(other_device.management_ip, "10.10.0.6")
+        self.assertEqual(other_metric.is_healthy, True)
 
 
 class TestWifiClientSession(TestWifiClientSessionMixin, TestCase):

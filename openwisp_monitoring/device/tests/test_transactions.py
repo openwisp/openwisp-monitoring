@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+from django.db import transaction
 from django.urls import reverse
 from openwisp_notifications.signals import notify
 from swapper import load_model
@@ -268,3 +269,23 @@ class TestTransactions(CreateConnectionsMixin, DeviceMonitoringTransactionTestca
         dc.is_working = True
         dc.save()
         perform_check.assert_not_called()
+
+    @patch("openwisp_monitoring.device.tasks.handle_disabled_organization.delay")
+    def test_organization_cleanup_is_dispatched_after_commit(self, mocked_task):
+        organization = self._create_org()
+        with transaction.atomic():
+            organization.is_active = False
+            organization.save(update_fields=["is_active"])
+            mocked_task.assert_not_called()
+        mocked_task.assert_called_once_with(str(organization.pk))
+
+    @patch("openwisp_monitoring.device.tasks.handle_disabled_organization.delay")
+    def test_organization_cleanup_is_not_dispatched_after_rollback(self, mocked_task):
+        organization = self._create_org()
+        with transaction.atomic():
+            organization.is_active = False
+            organization.save(update_fields=["is_active"])
+            transaction.set_rollback(True)
+        organization.refresh_from_db()
+        self.assertEqual(organization.is_active, True)
+        mocked_task.assert_not_called()

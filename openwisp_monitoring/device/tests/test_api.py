@@ -25,6 +25,7 @@ from ...monitoring.configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
 from ...monitoring.signals import post_metric_write, pre_metric_write
 from ..api.serializers import WifiSessionSerializer
 from ..signals import device_metrics_received
+from ..tasks import handle_disabled_organization
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
 start_time = timezone.now()
@@ -161,7 +162,8 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         o = self._create_org()
         d = self._create_device(organization=o)
         data = {"type": "DeviceMonitoring", "interfaces": []}
-        with self.assertNumQueries(4):
+        # A cold cache requires both the operational check and the device data.
+        with self.assertNumQueries(5):
             r = self._post_data(d.id, d.key, data)
         self.assertEqual(r.status_code, 200)
         # Add 1 for general metric and chart
@@ -279,7 +281,8 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         # this speeds up the test by reducing requests made
         del data2["resources"]
         additional_queries = 0 if self._is_timeseries_udp_writes else 1
-        with self.assertNumQueries(26 + additional_queries):
+        # A cold device cache also needs the fresh operational-state query.
+        with self.assertNumQueries(27 + additional_queries):
             response = self._post_data(device.id, device.key, data2)
         # Ensure cache is working
         with self.assertNumQueries(19 + additional_queries):
@@ -545,7 +548,7 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
 
         # Re-activating the device will allow POST requests again.
         device.activate()
-        with self.assertNumQueries(4):
+        with self.assertNumQueries(5):
             response = self._post_data(device.id, device.key, data)
         self.assertEqual(response.status_code, 200)
 
@@ -1869,6 +1872,32 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         url = reverse("monitoring:api_device_metric_list", args=[device.pk])
         response = self.client.get(url, {"is_healthy": "false"})
         self.assertEqual(response.status_code, 403)
+
+    def test_metrics_post_after_organization_reenabled(self):
+        organization = self._create_org()
+        device = self._create_device(organization=organization)
+        # Simulate Monitoring cleanup running before Controller deactivates the device.
+        organization.__class__.objects.filter(pk=organization.pk).update(
+            is_active=False
+        )
+        handle_disabled_organization(str(organization.pk))
+
+        response = self._post_data(device.pk, device.key, self._data())
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            DeviceData.get_devicedata(str(device.pk)).organization.is_active, False
+        )
+
+        organization.refresh_from_db()
+        organization.is_active = True
+        with self.captureOnCommitCallbacks(execute=True):
+            organization.save(update_fields=["is_active"])
+
+        response = self._post_data(device.pk, device.key, self._data())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            DeviceData.get_devicedata(str(device.pk)).organization.is_active, True
+        )
 
 
 class TestGeoApi(TestGeoMixin, AuthenticationMixin, DeviceMonitoringTestCase):
