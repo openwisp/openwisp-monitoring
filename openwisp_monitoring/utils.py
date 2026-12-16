@@ -3,6 +3,7 @@ from functools import wraps
 from time import sleep
 
 from django.db import transaction
+from swapper import load_model
 
 from .settings import MONITORING_TIMESERIES_RETRY_OPTIONS
 
@@ -39,13 +40,15 @@ def is_monitoring_blocked(obj):
     """
     Whether monitoring operations must be skipped for a related object.
 
-    Duck-typed so it works across generic relations: a deactivated
-    device or a device belonging to a disabled organization blocks
-    monitoring, everything else (None, non-device content objects) does
-    not.
+    Duck-typed so it works across generic relations: deactivated objects
+    and objects belonging to disabled organizations block monitoring.
+    A missing object does not block monitoring.
     """
     if obj is None:
         return False
+    # A generic relation can target an organization itself.
+    if isinstance(obj, load_model("openwisp_users", "Organization")):
+        return not obj.is_active
     if hasattr(obj, "is_deactivated") and obj.is_deactivated():
         return True
     organization = getattr(obj, "organization", None)

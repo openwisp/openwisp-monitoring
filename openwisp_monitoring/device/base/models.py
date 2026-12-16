@@ -377,6 +377,12 @@ class AbstractDeviceMonitoring(TimeStampedEditableModel):
                 deactivated status.
         """
         with transaction.atomic():
+            if clear_management_ip or (
+                value == "critical" and app_settings.AUTO_CLEAR_MANAGEMENT_IP
+            ):
+                # Deactivation saves the device before locking its monitoring row.
+                Device = load_model("config", "Device")
+                Device.objects.select_for_update().filter(pk=self.device_id).exists()
             monitoring = self.__class__.objects.select_for_update().get(pk=self.pk)
             if monitoring.status == "deactivated" and not allow_deactivated:
                 if clear_management_ip:
@@ -647,5 +653,7 @@ class AbstractWifiSession(TimeStampedEditableModel):
     def close_organization_sessions(cls, organization_id):
         """Closes the open sessions of a disabled organization's devices."""
         cls.objects.filter(
-            device__organization_id=organization_id, stop_time__isnull=True
+            device__organization_id=organization_id,
+            device__organization__is_active=False,
+            stop_time__isnull=True,
         ).update(stop_time=now())

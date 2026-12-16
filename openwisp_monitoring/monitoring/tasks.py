@@ -52,10 +52,13 @@ def timeseries_write(
     self, name, values, metric=None, check_threshold_kwargs=None, **kwargs
 ):
     """Writes and retries with exponential backoff on failures."""
-    metric = _get_metric(metric)
-    if metric is not None and is_monitoring_blocked(metric.content_object):
+    target_metric = _get_metric(metric)
+    if target_metric is not None and is_monitoring_blocked(
+        target_metric.content_object
+    ):
         return
     timeseries_db.write(name, values, **kwargs)
+    # A queued metric can be deleted while the backend write is in progress.
     _metric_post_write(name, values, metric, check_threshold_kwargs, **kwargs)
 
 

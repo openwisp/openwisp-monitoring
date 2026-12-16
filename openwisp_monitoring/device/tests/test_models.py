@@ -5,6 +5,7 @@ from unittest.mock import patch
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import transaction
+from django.db.models import QuerySet
 from django.test import TestCase, tag
 from django.utils.timezone import now, timedelta
 from freezegun import freeze_time
@@ -1020,6 +1021,33 @@ class TestDeviceMonitoring(
             write_device_metrics(str(device.pk), self._sample_data)
             write.assert_not_called()
 
+    def test_status_update_locks_device_before_monitoring(self):
+        device = self._create_device(organization=self._create_org())
+        device.management_ip = "10.10.0.5"
+        device.save()
+        monitoring = device.monitoring
+        locked_models = []
+        original_select_for_update = QuerySet.select_for_update
+
+        def record_lock(queryset, *args, **kwargs):
+            locked_models.append(queryset.model)
+            return original_select_for_update(queryset, *args, **kwargs)
+
+        # SQLite does not acquire row locks, so record the requested lock order.
+        with patch.object(QuerySet, "select_for_update", new=record_lock):
+            monitoring.update_status("critical")
+
+        monitoring.refresh_from_db()
+        device.refresh_from_db()
+        self.assertEqual(locked_models[:2], [self.device_model, DeviceMonitoring])
+        self.assertEqual(monitoring.status, "critical")
+        self.assertEqual(device.management_ip, None)
+
+        locked_models.clear()
+        with patch.object(QuerySet, "select_for_update", new=record_lock):
+            monitoring.update_status("ok")
+        self.assertEqual(locked_models, [DeviceMonitoring])
+
 
 class TestTransactionDeviceMonitoring(
     CreateConnectionsMixin, MonitoringTestMixin, DeviceMonitoringTransactionTestcase
@@ -1319,7 +1347,8 @@ class TestTransactionDeviceMonitoring(
         device.organization.__class__.objects.filter(pk=device.organization_id).update(
             is_active=False
         )
-        with self.assertNumQueries(10):
+        # The device lock precedes the monitoring lock to avoid deadlocks.
+        with self.assertNumQueries(11):
             handle_disabled_organization(str(device.organization_id))
 
         monitoring.refresh_from_db()
@@ -1334,6 +1363,39 @@ class TestTransactionDeviceMonitoring(
         self.assertEqual(other_monitoring.status, "ok")
         self.assertEqual(other_device.management_ip, "10.10.0.6")
         self.assertEqual(other_metric.is_healthy, True)
+
+    def test_disabled_organization_cleanup_preserves_new_session_after_reenable(self):
+        organization = self._create_org()
+        device = self._create_device(organization=organization)
+        wifi_client = WifiClient(mac_address="22:33:44:55:66:77")
+        wifi_client.full_clean()
+        wifi_client.save()
+        wifi_session = WifiSession(
+            device=device,
+            wifi_client=wifi_client,
+            ssid="Free Public WiFi",
+            interface_name="wlan0",
+        )
+        organization.__class__.objects.filter(pk=organization.pk).update(
+            is_active=False
+        )
+
+        def reenable_and_create_session(organization_id):
+            organization.__class__.objects.filter(pk=organization_id).update(
+                is_active=True
+            )
+            wifi_session.full_clean()
+            wifi_session.save()
+
+        with patch.object(
+            DeviceMonitoring,
+            "handle_disabled_organization",
+            side_effect=reenable_and_create_session,
+        ):
+            handle_disabled_organization(str(organization.pk))
+
+        wifi_session.refresh_from_db()
+        self.assertEqual(wifi_session.stop_time, None)
 
 
 class TestWifiClientSession(TestWifiClientSessionMixin, TestCase):

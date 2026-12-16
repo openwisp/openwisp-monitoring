@@ -583,6 +583,26 @@ class TestModels(TestMonitoringMixin, TestCase):
         # alert_field same as field_name
         self.assertEqual(m.alert_field, "test_related_3")
 
+    @patch("openwisp_monitoring.monitoring.tasks.post_metric_write.send")
+    @patch("openwisp_monitoring.monitoring.tasks.timeseries_db.write")
+    def test_queued_write_skips_metric_deleted_during_backend_write(
+        self, mocked_write, mocked_signal
+    ):
+        metric = self._create_object_metric()
+        self._create_alert_settings(
+            metric=metric, custom_operator=">", custom_threshold=5, custom_tolerance=0
+        )
+        data = metric.write(10, write=False)
+        data["metric"] = metric.pk
+        mocked_write.side_effect = lambda *args, **kwargs: Metric.objects.filter(
+            pk=metric.pk
+        ).delete()
+
+        timeseries_write.run(**data)
+
+        self.assertEqual(Metric.objects.filter(pk=metric.pk).exists(), False)
+        mocked_signal.assert_not_called()
+
 
 class TestBlockedMetricWrites(DeviceMonitoringTestCase):
     def _create_blocked_metric(self):
@@ -727,3 +747,22 @@ class TestBlockedMetricWrites(DeviceMonitoringTestCase):
         self.assertEqual(metric.is_healthy_tolerant, True)
         mocked_write.assert_not_called()
         mocked_signal.assert_not_called()
+
+    @patch("openwisp_monitoring.monitoring.base.models._timeseries_write")
+    @patch("openwisp_monitoring.monitoring.base.models.pre_metric_write.send")
+    def test_metric_write_for_disabled_organization_target(
+        self, mocked_signal, mocked_write
+    ):
+        organization = self._create_org()
+        metric = self._create_object_metric(content_object=organization)
+        metric.write(1)
+        mocked_signal.assert_called_once()
+        mocked_write.assert_called_once()
+        mocked_signal.reset_mock()
+        mocked_write.reset_mock()
+        organization.is_active = False
+        organization.save(update_fields=["is_active"])
+
+        self.assertEqual(metric.write(1), None)
+        mocked_signal.assert_not_called()
+        mocked_write.assert_not_called()

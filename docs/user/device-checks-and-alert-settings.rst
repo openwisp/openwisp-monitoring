@@ -100,3 +100,15 @@ alerts** or affect the **health status** of a device. Threshold checks and
 health evaluations are only applied to fresh data. This approach prevents
 conflicts between outdated information and the device's current state,
 which may have changed significantly.
+
+Deleting Settings and Charts from Read-Only Metrics
+---------------------------------------------------
+
+Metrics for deactivated devices and disabled organizations are read-only.
+To delete an alert setting or chart without deleting its metric, open the
+metric in the admin, select **Delete** next to the item, and confirm.
+
+This requires permission to view the metric and selected item, and delete
+the item. For non-superusers, the target must also be accessible through
+an organization-scoped admin. Access to disabled organizations may be
+limited by organization permissions.
