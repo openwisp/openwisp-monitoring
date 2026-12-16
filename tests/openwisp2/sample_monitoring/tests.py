@@ -1,3 +1,4 @@
+from openwisp_monitoring.monitoring.tests.test_admin import TestAdmin as BaseTestAdmin
 from openwisp_monitoring.monitoring.tests.test_charts import (
     TestCharts as BaseTestCharts,
 )
@@ -17,6 +18,11 @@ from openwisp_monitoring.monitoring.tests.test_monitoring_notifications import (
 
 class TestDatabase(BaseTestDatabase):
     app = "sample_monitoring"
+
+
+class TestAdmin(BaseTestAdmin):
+    app_label = "sample_monitoring"
+    check_app_label = "sample_check"
 
 
 class TestModels(BaseTestModels):
@@ -52,6 +58,7 @@ class TestTransactionMonitoringNotifications(
 
 # this is necessary to avoid excuting the base test suites
 del BaseTestDatabase
+del BaseTestAdmin
 del BaseTestCharts
 del BaseTestModels
 del BaseTestMonitoringNotifications
