@@ -2,6 +2,7 @@ import json
 import logging
 
 from celery import shared_task
+from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist
@@ -58,7 +59,7 @@ def run_checks(checks=None):
         perform_check.delay(check["id"])
 
 
-@shared_task(time_limit=30 * 60)
+@shared_task(soft_time_limit=28 * 60, time_limit=30 * 60)
 def perform_check(uuid):
     """Performs check with specified uuid.
 
@@ -70,7 +71,11 @@ def perform_check(uuid):
     except ObjectDoesNotExist:
         logger.warning(f"The check with uuid {uuid} has been deleted")
         return
-    result = check.perform_check()
+    try:
+        result = check.perform_check()
+    except SoftTimeLimitExceeded:
+        logger.warning(f'Check "{check}" exceeded the task soft time limit')
+        return
     if settings.DEBUG:  # pragma: nocover
         print(json.dumps(result, indent=4, sort_keys=True))
 
