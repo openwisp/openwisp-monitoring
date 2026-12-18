@@ -9,12 +9,8 @@ openwisp-monitoring
     :target: https://coveralls.io/github/openwisp/openwisp-monitoring?branch=master
     :alt: Test coverage
 
-.. image:: https://img.shields.io/librariesio/github/openwisp/openwisp-monitoring
-    :target: https://libraries.io/github/openwisp/openwisp-monitoring#repository_dependencies
-    :alt: Dependency monitoring
-
 .. image:: https://badge.fury.io/py/openwisp-monitoring.svg
-    :target: http://badge.fury.io/py/openwisp-monitoring
+    :target: https://pypi.org/project/openwisp-monitoring/
     :alt: pypi
 
 .. image:: https://pepy.tech/badge/openwisp-monitoring
@@ -24,10 +20,6 @@ openwisp-monitoring
 .. image:: https://img.shields.io/gitter/room/nwjs/nw.js.svg?style=flat-square
     :target: https://gitter.im/openwisp/monitoring
     :alt: support chat
-
-.. image:: https://img.shields.io/badge/code%20style-black-000000.svg
-    :target: https://pypi.org/project/black/
-    :alt: code style: black
 
 .. image:: https://github.com/openwisp/openwisp-monitoring/raw/docs/docs/monitoring-demo.gif
     :target: https://github.com/openwisp/openwisp-monitoring/tree/docs/docs/monitoring-demo.gif
