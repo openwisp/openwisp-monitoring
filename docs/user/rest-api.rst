@@ -91,6 +91,11 @@ multi-tenancy and allows filtering monitoring data by
     The ``start`` and ``end`` parameters should be in the format
     ``YYYY-MM-DD H:M:S``, otherwise 400 Bad Response will be returned.
 
+    The requested time frame cannot exceed 365 days, whether it is
+    specified with ``time`` or with ``start`` and ``end`` (a custom range
+    is measured in whole days), otherwise 400 Bad Response will be
+    returned.
+
 Retrieve Device Charts and Device Status Data
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -114,6 +119,9 @@ The format used for Device Status is inspired by `NetJSON DeviceMonitoring
       - ``7d``: returns data of the last 7 days
       - ``30d``: returns data of the last 30 days
       - ``365d``: returns data of the last 365 days
+
+      The time frame cannot exceed 365 days, otherwise 400 Bad Response
+      will be returned.
 
 - In alternative to ``time`` it is possible to request chart data for a
   custom date range by using the ``start`` and ``end`` parameters, e.g.:
