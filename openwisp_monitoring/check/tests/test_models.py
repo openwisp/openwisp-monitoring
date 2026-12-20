@@ -3,7 +3,9 @@ from unittest.mock import patch
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
+from django.db import connection
 from django.test import TransactionTestCase, tag
+from django.test.utils import CaptureQueriesContext
 from django.utils.timezone import now
 from freezegun import freeze_time
 from swapper import load_model
@@ -461,6 +463,41 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
             self.assertTrue(device_ping.is_active)
             self.assertTrue(device_ping.effective_is_active)
 
+    def test_device_group_effective_params_cached(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping",
+            check_type=self._PING,
+            content_object=group,
+            params={"count": 2},
+        )
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping = Check.objects.get(
+            content_type=device_ct,
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        self.assertEqual(device_ping.effective_params, {"count": 2})
+        fresh = Check.objects.get(pk=device_ping.pk)
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(fresh.effective_params, {"count": 2})
+        group_queries = [
+            query["sql"]
+            for query in queries.captured_queries
+            if Check._meta.db_table in query["sql"]
+        ]
+        self.assertEqual(
+            group_queries,
+            [],
+            "Effective params must not query the group Check table after warming",
+        )
+        group_ping.params = {"count": 9}
+        group_ping.save()
+        fresh = Check.objects.get(pk=device_ping.pk)
+        self.assertEqual(fresh.effective_params, {"count": 9})
+
     def test_device_group_check_sync_and_group_change(self):
         org = self._create_org()
         group1 = DeviceGroup.objects.create(name="Group 1", organization=org)
@@ -584,6 +621,29 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
             ).is_active
         )
 
+    def test_group_check_type_change_does_not_crash(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        group_ping.check_type = self._CONFIG_APPLIED
+        group_ping.full_clean()
+        group_ping.save()
+        device_checks = Check.objects.filter(
+            content_type=device_ct, object_id=str(device.pk)
+        )
+        self.assertTrue(
+            device_checks.filter(
+                check_type=self._CONFIG_APPLIED, is_active=True
+            ).exists()
+        )
+        self.assertFalse(
+            device_checks.filter(check_type=self._PING, is_active=True).exists()
+        )
+
     def test_group_deletion_disables_device_checks(self):
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)
@@ -601,15 +661,19 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
         device_ping.refresh_from_db()
         device.monitoring.refresh_from_db()
         self.assertIsNone(device.group_id)
-        self.assertFalse(
+        self.assertTrue(
             device_ping.is_active,
-            "Deleting a group must disable device checks configured by the group",
+            "Deleting a group must restore automatic device checks",
+        )
+        device_checks = Check.objects.filter(
+            content_type=device_ct, object_id=str(device.pk)
         )
         self.assertEqual(
-            device.monitoring.status,
-            "unknown",
-            "Deleting a group must update monitoring status of member devices",
+            {check.check_type for check in device_checks},
+            {check_class[0] for check_class in app_settings.CHECK_CLASSES},
+            "Deleting a group must restore the automatic check set",
         )
+        self.assertTrue(all(device_checks.values_list("is_active", flat=True)))
 
     def test_device_group_reset_restores_auto_checks(self):
         org = self._create_org()

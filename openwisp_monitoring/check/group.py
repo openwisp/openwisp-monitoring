@@ -1,6 +1,8 @@
+from cache_memoize import cache_memoize
 from django.contrib.contenttypes.models import ContentType
 from swapper import load_model
 
+from ..settings import CACHE_TIMEOUT
 from ..utils import get_device_group_content_type
 from . import settings as app_settings
 
@@ -26,7 +28,38 @@ def group_has_checks(group):
 def get_group_check_for_device(device, check_type):
     if not device.group_id:
         return None
-    return get_group_checks(device.group).filter(check_type=check_type).first()
+    return _get_group_check(device.group_id, check_type)
+
+
+def _group_check_cache_key(group_id, check_type):
+    return f"monitoring_group_check:{str(group_id)}:{check_type}"
+
+
+@cache_memoize(CACHE_TIMEOUT, key_generator_callable=_group_check_cache_key)
+def _get_group_check(group_id, check_type):
+    Check = load_model("check", "Check")
+    return Check.objects.filter(
+        content_type=get_device_group_content_type(),
+        object_id=str(group_id),
+        check_type=check_type,
+    ).first()
+
+
+def invalidate_group_check_cache(group_id, check_type):
+    _get_group_check.invalidate(group_id, check_type)
+
+
+def invalidate_group_check_cache_before_save(instance, **kwargs):
+    if not is_group_check(instance) or not instance.pk:
+        return
+    Check = load_model("check", "Check")
+    old_check_type = (
+        Check.objects.filter(pk=instance.pk)
+        .values_list("check_type", flat=True)
+        .first()
+    )
+    if old_check_type and old_check_type != instance.check_type:
+        invalidate_group_check_cache(instance.object_id, old_check_type)
 
 
 def get_device_for_check(check):
@@ -156,8 +189,16 @@ def sync_device_checks(device, group=_GROUP_UNSET, reset_unspecified=False):
         group_check_types.add(group_check.check_type)
         device_check = existing.get(group_check.check_type)
         if device_check is None:
+            name = group_check.name
+            if Check.objects.filter(
+                content_type=device_ct,
+                object_id=str(device.pk),
+                name=name,
+            ).exists():
+                suffix = group_check.check_type.rsplit(".", 1)[-1]
+                name = f"{name} ({suffix})"
             device_check = Check(
-                name=group_check.name,
+                name=name,
                 check_type=group_check.check_type,
                 content_type=device_ct,
                 object_id=str(device.pk),
@@ -197,6 +238,7 @@ def handle_device_group_changed(instance, group_id, old_group_id, **kwargs):
 def handle_group_check_saved(instance, created, **kwargs):
     if not is_group_check(instance):
         return
+    invalidate_group_check_cache(instance.object_id, instance.check_type)
     group = instance.content_object
     if group is not None:
         sync_group_devices(group)
@@ -223,6 +265,7 @@ def _disable_device_checks(group, check_types):
 def handle_group_check_deleted(instance, **kwargs):
     if not is_group_check(instance):
         return
+    invalidate_group_check_cache(instance.object_id, instance.check_type)
     DeviceGroup = load_model("config", "DeviceGroup")
     group = DeviceGroup.objects.filter(pk=instance.object_id).first()
     if group is None:
@@ -235,9 +278,10 @@ def handle_group_check_deleted(instance, **kwargs):
     _disable_device_checks(group, [instance.check_type])
 
 
-def disable_group_device_checks(instance, **kwargs):
-    group_check_types = get_group_checks(instance).values_list("check_type", flat=True)
-    _disable_device_checks(instance, group_check_types)
+def reset_group_device_checks(instance, **kwargs):
+    Device = load_model("config", "Device")
+    for device in Device.objects.filter(group_id=instance.pk).iterator():
+        sync_device_checks(device, group=None, reset_unspecified=True)
 
 
 def delete_group_checks(instance, **kwargs):

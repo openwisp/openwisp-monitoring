@@ -263,6 +263,60 @@ class TestAdmin(
         )
         self.assertEqual(group_check.params, {"count": 3})
 
+    def test_device_group_admin_check_type_is_readonly_for_existing_rows(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        device = self._create_device(organization=org, group=group)
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+            args=[group.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
+        prefix = f"{check_model_name}-content_type-object_id-0"
+        self.assertEqual(data[f"{prefix}-check_type"], self._PING)
+        data[f"{prefix}-check_type"] = CHECK_CLASSES[1][0]
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        group_ping.refresh_from_db()
+        self.assertEqual(group_ping.check_type, self._PING)
+        device_checks = Check.objects.filter(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+        )
+        self.assertTrue(
+            device_checks.filter(check_type=self._PING, is_active=True).exists()
+        )
+        self.assertFalse(device_checks.filter(check_type=CHECK_CLASSES[1][0]).exists())
+
+    def test_device_group_change_view_checks_permission_before_metrics(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        Metric.objects.filter(content_type=group_ct, object_id=str(group.pk)).delete()
+        staff = self._create_user(
+            username="no-group-perm",
+            email="no-group-perm@example.com",
+            is_staff=True,
+        )
+        self.client.force_login(staff)
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+            args=[group.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(
+            Metric.objects.filter(
+                content_type=group_ct, object_id=str(group.pk)
+            ).exists(),
+            "Unauthorized admin GET must not create group metrics",
+        )
+
     def test_device_group_admin_default_extra_check_row(self):
         org = self._create_org()
         url = reverse(

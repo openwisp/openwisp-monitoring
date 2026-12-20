@@ -51,7 +51,11 @@ def ensure_group_metrics(group):
         try:
             metric.alertsettings
         except ObjectDoesNotExist:
-            alert_settings = AlertSettings(metric=metric)
+            alert_settings = AlertSettings(
+                metric=metric,
+                is_active=configuration
+                not in AlertSettings._DEFAULT_INACTIVE_CONFIGURATIONS,
+            )
             alert_settings.full_clean()
             alert_settings.save()
 

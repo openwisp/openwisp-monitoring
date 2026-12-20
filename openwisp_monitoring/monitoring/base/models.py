@@ -879,6 +879,7 @@ class AbstractAlertSettings(TimeStampedEditableModel):
             "disable this alert for this object and all users"
         ),
     )
+    is_active_overridden = models.BooleanField(default=False, editable=False)
     metric = models.OneToOneField(
         get_model_name("monitoring", "Metric"), on_delete=models.CASCADE
     )
@@ -967,6 +968,30 @@ class AbstractAlertSettings(TimeStampedEditableModel):
         return self.config_dict["operator"]
 
     @property
+    def _default_is_active(self):
+        return self.metric.configuration not in self._DEFAULT_INACTIVE_CONFIGURATIONS
+
+    def save(self, *args, **kwargs):
+        previous = None
+        if self.pk:
+            previous = (
+                type(self)
+                .objects.filter(pk=self.pk)
+                .values_list("is_active", flat=True)
+                .first()
+            )
+        if previous is not None:
+            if previous != self.is_active:
+                self.is_active_overridden = True
+        elif self.is_active != self._default_is_active:
+            self.is_active_overridden = True
+        if self.is_active_overridden and kwargs.get("update_fields") is not None:
+            kwargs["update_fields"] = set(kwargs["update_fields"]) | {
+                "is_active_overridden"
+            }
+        return super().save(*args, **kwargs)
+
+    @property
     def effective_is_active(self):
         group = self.group_alert_settings
         if group is None:
@@ -975,7 +1000,9 @@ class AbstractAlertSettings(TimeStampedEditableModel):
             return False
         if self.is_active:
             return True
-        return self.metric.configuration in self._DEFAULT_INACTIVE_CONFIGURATIONS
+        if self.is_active_overridden:
+            return False
+        return not self._default_is_active
 
     def _value_crossed(self, current_value):
         threshold_value = self.threshold

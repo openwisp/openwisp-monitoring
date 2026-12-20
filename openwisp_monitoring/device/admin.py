@@ -169,10 +169,17 @@ class CheckInline(DeactivatedDeviceReadOnlyInlinePermissionMixin, GenericStacked
         return super().get_readonly_fields(request, obj)
 
 
+class DeviceGroupCheckInlineForm(CheckInlineForm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance and self.instance.pk:
+            self.fields["check_type"].disabled = True
+
+
 class DeviceGroupCheckInline(InlinePermissionMixin, GenericStackedInline):
     model = Check
     extra = 1
-    form = CheckInlineForm
+    form = DeviceGroupCheckInlineForm
     formset = CheckInlineFormSet
     fields = ["is_active", "check_type", "params"]
     inline_permission_suffix = "check_inline"
@@ -192,6 +199,12 @@ class AlertSettingsForm(ModelForm):
                 "custom_operator": instance.operator,
                 "custom_threshold": instance.threshold,
             }
+            if (
+                instance.metric_id
+                and not instance._default_is_active
+                and not instance.is_active
+            ):
+                kwargs["initial"]["is_active"] = instance.effective_is_active
         super().__init__(*args, **kwargs)
 
     def _post_clean(self):
@@ -221,7 +234,13 @@ class AlertSettingsForm(ModelForm):
         if self.instance._delete_instance:
             self.instance.delete()
             return self.instance
-        return super().save(commit)
+        instance = super().save(commit=False)
+        if "is_active" in self.changed_data:
+            instance.is_active_overridden = True
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
 
 
 class DeviceGroupAlertSettingsForm(ModelForm):
@@ -351,7 +370,7 @@ class DeviceGroupAdmin(BaseDeviceGroupAdmin, NestedModelAdmin):
 
     def change_view(self, request, object_id, form_url="", extra_context=None):
         group = self.get_object(request, object_id)
-        if group is not None:
+        if group is not None and self.has_view_or_change_permission(request, group):
             ensure_group_metrics(group)
         return super().change_view(request, object_id, form_url, extra_context)
 

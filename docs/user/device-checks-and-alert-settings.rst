@@ -115,9 +115,10 @@ override the group configuration, while values equal to the group
 configuration remain inherited rather than becoming device overrides. For
 devices belonging to a group that configures alert settings for a metric,
 alerts are enabled only when both the device and group ``is_active``
-settings are enabled. The exception is Iperf3, whose device alert settings
-are created inactive by default: enabling the group setting activates
-those default-off rows. Disabling the group setting always disables alerts
+settings are enabled. Group Iperf3 alert settings are created inactive by
+default, matching device Iperf3 settings; enabling the group setting
+activates default-off Iperf3 device rows unless the device setting was
+explicitly disabled. Disabling the group setting always disables alerts
 for the metric.
 
 How is Historical Data Handled?

@@ -1,5 +1,5 @@
 from django.apps import AppConfig
-from django.db.models.signals import post_delete, post_save, pre_delete
+from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
 from django.utils.translation import gettext_lazy as _
 from swapper import load_model
 
@@ -18,10 +18,11 @@ class CheckConfig(AppConfig):
     def _connect_signals(self):
         from .group import (
             delete_group_checks,
-            disable_group_device_checks,
             handle_device_group_changed,
             handle_group_check_deleted,
             handle_group_check_saved,
+            invalidate_group_check_cache_before_save,
+            reset_group_device_checks,
         )
 
         Check = load_model("check", "Check")
@@ -43,10 +44,15 @@ class CheckConfig(AppConfig):
             sender=Check,
             dispatch_uid="monitoring_group_check_deleted",
         )
+        pre_save.connect(
+            invalidate_group_check_cache_before_save,
+            sender=Check,
+            dispatch_uid="monitoring_group_check_cache_pre_save",
+        )
         pre_delete.connect(
-            disable_group_device_checks,
+            reset_group_device_checks,
             sender=DeviceGroup,
-            dispatch_uid="monitoring_device_group_checks_disabled",
+            dispatch_uid="monitoring_device_group_checks_reset",
         )
         post_delete.connect(
             delete_group_checks,

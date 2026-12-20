@@ -679,7 +679,7 @@ class TestModels(TestMonitoringMixin, TestCase):
             configuration="iperf3",
         )
         group_alert = group_iperf3.alertsettings
-        self.assertTrue(group_alert.is_active)
+        self.assertFalse(group_alert.is_active)
         device = Device.objects.create(
             name="test-device",
             organization=org,
@@ -697,9 +697,25 @@ class TestModels(TestMonitoringMixin, TestCase):
         device_alert.full_clean()
         device_alert.save()
         self.assertFalse(device_alert.is_active)
+        self.assertFalse(
+            device_alert.effective_is_active,
+            "An inactive group must keep Iperf3 alerts disabled",
+        )
+        group_alert.is_active = True
+        group_alert.save()
+        device_alert.refresh_from_db()
         self.assertTrue(
             device_alert.effective_is_active,
             "Group is_active must be able to enable alerts for Iperf3",
+        )
+        device_alert.is_active = True
+        device_alert.save()
+        device_alert.is_active = False
+        device_alert.save()
+        device_alert.refresh_from_db()
+        self.assertFalse(
+            device_alert.effective_is_active,
+            "An explicit device disable must override group Iperf3 enablement",
         )
         group_alert.is_active = False
         group_alert.save()
