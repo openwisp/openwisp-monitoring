@@ -74,6 +74,8 @@ class AbstractCheck(TimeStampedEditableModel):
         return "{0} ({1}: {2})".format(self.name, model_name, obj)
 
     def clean(self):
+        if not self.check_type:
+            return
         if is_group_check(self):
             self.check_instance.validate_params()
         else:

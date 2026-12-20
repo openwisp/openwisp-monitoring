@@ -509,6 +509,11 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
         group_ping = Check.objects.create(
             name="Ping", check_type=self._PING, content_object=group
         )
+        group_config = Check.objects.create(
+            name="Configuration Applied",
+            check_type=self._CONFIG_APPLIED,
+            content_object=group,
+        )
         device = self._create_device(organization=org, group=group)
         device_ct = ContentType.objects.get_for_model(Device)
         device_ping = Check.objects.get(
@@ -533,4 +538,125 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
         )
         group.delete()
         self.assertFalse(Check.objects.filter(pk=group_ping.pk).exists())
+        self.assertFalse(Check.objects.filter(pk=group_config.pk).exists())
         self.assertTrue(Check.objects.filter(pk=device_ping.pk).exists())
+
+    def test_check_without_type_validation(self):
+        check = Check(name="Ping", check_type="")
+        with self.assertRaises(ValidationError) as error:
+            check.full_clean()
+        self.assertIn("check_type", error.exception.message_dict)
+
+    def test_group_check_deletion_updates_monitoring_status(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        Check.objects.create(
+            name="Configuration Applied",
+            check_type=self._CONFIG_APPLIED,
+            content_object=group,
+        )
+        device = self._create_device(organization=org, group=group)
+        device.monitoring.update_status("ok")
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping = Check.objects.get(
+            content_type=device_ct,
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        self.assertTrue(device_ping.is_active)
+        group_ping.delete()
+        device_ping.refresh_from_db()
+        device.monitoring.refresh_from_db()
+        self.assertFalse(device_ping.is_active)
+        self.assertEqual(
+            device.monitoring.status,
+            "unknown",
+            "Disabling a critical device check must update monitoring status",
+        )
+        self.assertTrue(
+            Check.objects.get(
+                content_type=device_ct,
+                object_id=str(device.pk),
+                check_type=self._CONFIG_APPLIED,
+            ).is_active
+        )
+
+    def test_group_deletion_disables_device_checks(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        Check.objects.create(name="Ping", check_type=self._PING, content_object=group)
+        device = self._create_device(organization=org, group=group)
+        device.monitoring.update_status("ok")
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping = Check.objects.get(
+            content_type=device_ct,
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        group.delete()
+        device.refresh_from_db()
+        device_ping.refresh_from_db()
+        device.monitoring.refresh_from_db()
+        self.assertIsNone(device.group_id)
+        self.assertFalse(
+            device_ping.is_active,
+            "Deleting a group must disable device checks configured by the group",
+        )
+        self.assertEqual(
+            device.monitoring.status,
+            "unknown",
+            "Deleting a group must update monitoring status of member devices",
+        )
+
+    def test_device_group_reset_restores_auto_checks(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        Check.objects.create(name="Ping", check_type=self._PING, content_object=group)
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_checks = Check.objects.filter(
+            content_type=device_ct, object_id=str(device.pk)
+        )
+        self.assertEqual(device_checks.count(), 1)
+        device.group = None
+        device.save()
+        device_checks = Check.objects.filter(
+            content_type=device_ct, object_id=str(device.pk)
+        )
+        self.assertEqual(
+            {check.check_type for check in device_checks},
+            {check_class[0] for check_class in app_settings.CHECK_CLASSES},
+            "Leaving a group must restore the automatic check set",
+        )
+        self.assertTrue(all(device_checks.values_list("is_active", flat=True)))
+
+    def test_removing_last_group_check_restores_auto_checks(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping = Check.objects.get(
+            content_type=device_ct,
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        group_ping.is_active = False
+        group_ping.save()
+        device_ping.refresh_from_db()
+        self.assertFalse(device_ping.is_active)
+        group_ping.delete()
+        device_checks = Check.objects.filter(
+            content_type=device_ct, object_id=str(device.pk)
+        )
+        self.assertEqual(
+            {check.check_type for check in device_checks},
+            {check_class[0] for check_class in app_settings.CHECK_CLASSES},
+            "Removing the last group check must restore automatic checks",
+        )
+        self.assertTrue(all(device_checks.values_list("is_active", flat=True)))

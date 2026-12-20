@@ -1,8 +1,10 @@
+from cache_memoize import cache_memoize
 from django.core.exceptions import ObjectDoesNotExist
 from django.utils.module_loading import import_string
 from django.utils.text import slugify
 from swapper import load_model
 
+from ..settings import CACHE_TIMEOUT
 from ..utils import get_device_group_content_type
 
 
@@ -62,6 +64,24 @@ def delete_group_metrics(instance):
     ).delete()
 
 
+def _group_metric_cache_key(group_id, configuration=None, key=None):
+    return f"monitoring_group_metric:{group_id}:{configuration or ''}:{key or ''}"
+
+
+@cache_memoize(CACHE_TIMEOUT, key_generator_callable=_group_metric_cache_key)
+def _get_group_metric(group_id, configuration=None, key=None):
+    Metric = load_model("monitoring", "Metric")
+    lookup = {
+        "content_type_id": get_device_group_content_type().pk,
+        "object_id": str(group_id),
+    }
+    if configuration:
+        lookup["configuration"] = configuration
+    else:
+        lookup["key"] = key
+    return Metric.objects.select_related("alertsettings").filter(**lookup).first()
+
+
 def get_group_metric(metric):
     if not metric.content_type_id or not metric.object_id:
         return None
@@ -69,16 +89,18 @@ def get_group_metric(metric):
     content_object = metric.content_object
     if not isinstance(content_object, Device) or not content_object.group_id:
         return None
-    lookup = {
-        "content_type_id": get_device_group_content_type().pk,
-        "object_id": str(content_object.group_id),
-    }
     if metric.configuration:
-        lookup["configuration"] = metric.configuration
+        return _get_group_metric(
+            content_object.group_id, configuration=metric.configuration
+        )
+    return _get_group_metric(content_object.group_id, key=metric.key)
+
+
+def invalidate_group_metric_cache(group_id, configuration=None, key=None):
+    if configuration:
+        _get_group_metric.invalidate(group_id, configuration=configuration)
     else:
-        lookup["key"] = metric.key
-    Metric = load_model("monitoring", "Metric")
-    return Metric.objects.select_related("alertsettings").filter(**lookup).first()
+        _get_group_metric.invalidate(group_id, key=key)
 
 
 def get_group_alert_settings(alert_settings):

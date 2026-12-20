@@ -1,4 +1,5 @@
 from copy import deepcopy
+from html.parser import HTMLParser
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
@@ -6,7 +7,6 @@ from django.contrib.contenttypes.forms import generic_inlineformset_factory
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import connection
-from django.forms.models import inlineformset_factory
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils.timezone import datetime, now, timedelta
@@ -19,7 +19,7 @@ from openwisp_controller.geo.tests.utils import TestGeoMixin
 from openwisp_users.tests.utils import TestMultitenantAdminMixin
 
 from ...check.settings import CHECK_CLASSES
-from ..admin import CheckInline, CheckInlineFormSet, DeviceGroupAlertSettingsForm
+from ..admin import CheckInline, CheckInlineFormSet
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
 Chart = load_model("monitoring", "Chart")
@@ -41,6 +41,80 @@ Location = load_model("geo", "Location")
 # model_name changes if swapped
 check_model_name = get_model_name("check", "Check").lower().replace(".", "-")
 metric_model_name = get_model_name("monitoring", "Metric").lower().replace(".", "-")
+
+
+class _AdminFormDataParser(HTMLParser):
+    """Extracts browser-submitted form fields from a rendered admin page."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_form = False
+        self.data = {}
+        self.select = None
+        self.textarea = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            form_id = attrs.get("id", "")
+            if form_id.endswith("_form") and form_id != "logout-form":
+                self.in_form = True
+            return
+        if not self.in_form:
+            return
+        if tag == "input":
+            name = attrs.get("name", "")
+            if not name or "__prefix__" in name:
+                return
+            input_type = attrs.get("type", "text")
+            if input_type in ("submit", "button", "image", "file", "reset"):
+                return
+            if input_type in ("checkbox", "radio"):
+                if "checked" in attrs:
+                    self.data[name] = attrs.get("value", "on")
+            else:
+                self.data[name] = attrs.get("value", "")
+        elif tag == "select":
+            name = attrs.get("name", "")
+            if not name or "__prefix__" in name:
+                return
+            self.select = {
+                "name": name,
+                "multiple": "multiple" in attrs,
+                "values": [],
+            }
+        elif tag == "option" and self.select is not None:
+            if "selected" in attrs:
+                self.select["values"].append(attrs.get("value", ""))
+        elif tag == "textarea":
+            name = attrs.get("name", "")
+            if not name or "__prefix__" in name:
+                return
+            self.textarea = {"name": name, "data": []}
+
+    def handle_data(self, data):
+        if self.textarea is not None:
+            self.textarea["data"].append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.in_form = False
+        elif tag == "select" and self.select is not None:
+            values = self.select["values"]
+            name = self.select["name"]
+            self.data[name] = (
+                values if self.select["multiple"] else values[0] if values else ""
+            )
+            self.select = None
+        elif tag == "textarea" and self.textarea is not None:
+            self.data[self.textarea["name"]] = "".join(self.textarea["data"])
+            self.textarea = None
+
+
+def _admin_post_data(response):
+    parser = _AdminFormDataParser()
+    parser.feed(response.content.decode())
+    return parser.data
 
 
 class TestAdmin(
@@ -148,6 +222,7 @@ class TestAdmin(
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "check-content_type-object_id-0-is_active")
         self.assertContains(response, "check-content_type-object_id-0-params")
+        self.assertNotContains(response, "check-content_type-object_id-0-DELETE")
         self.assertContains(response, "alertsettings-0-is_active")
         self.assertContains(response, "alertsettings-0-custom_operator")
         self.assertContains(response, "alertsettings-0-custom_threshold")
@@ -188,49 +263,158 @@ class TestAdmin(
         )
         self.assertEqual(group_check.params, {"count": 3})
 
-    def test_device_group_alert_settings_form(self):
+    def test_device_group_admin_default_extra_check_row(self):
+        org = self._create_org()
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_add"
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
+        group_check_prefix = f"{check_model_name}-content_type-object_id"
+        self.assertEqual(data[f"{group_check_prefix}-0-check_type"], "")
+        self.assertEqual(data[f"{group_check_prefix}-0-is_active"], "on")
+        self.assertEqual(data[f"{group_check_prefix}-0-params"].strip(), "{}")
+        data["name"] = "Routers"
+        data["organization"] = str(org.pk)
+        self._strip_check_initial_data(data, group_check_prefix)
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        group = DeviceGroup.objects.get(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        self.assertFalse(
+            Check.objects.filter(
+                content_type=group_ct, object_id=str(group.pk)
+            ).exists()
+        )
+        with self.subTest("Untouched extra check row on change view"):
+            change_url = reverse(
+                f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+                args=[group.pk],
+            )
+            response = self.client.get(change_url)
+            self.assertEqual(response.status_code, 200)
+            data = _admin_post_data(response)
+            data["name"] = "Routers updated"
+            self._strip_check_initial_data(data, group_check_prefix)
+            response = self.client.post(change_url, data)
+            self.assertEqual(response.status_code, 302)
+            group.refresh_from_db()
+            self.assertEqual(group.name, "Routers updated")
+            self.assertFalse(
+                Check.objects.filter(
+                    content_type=group_ct, object_id=str(group.pk)
+                ).exists()
+            )
+
+    @staticmethod
+    def _strip_check_initial_data(data, prefix):
+        # The default extra row is also valid when the client does not send
+        # hidden JSON initial fields (e.g. omitted by custom import scripts).
+        for key in list(data):
+            if key.startswith(f"initial-{prefix}"):
+                del data[key]
+
+    def test_device_group_admin_nested_alert_settings_inline_post(self):
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+            args=[group.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
         group_ct = ContentType.objects.get_for_model(DeviceGroup)
-        metric = Metric.objects.get(
+        group_metrics = list(
+            Metric.objects.filter(
+                content_type=group_ct, object_id=str(group.pk)
+            ).order_by("name")
+        )
+        ping_index = next(
+            index
+            for index, metric in enumerate(group_metrics)
+            if metric.configuration == "ping"
+        )
+        prefix = (
+            f"{metric_model_name}-content_type-object_id-{ping_index}-alertsettings"
+        )
+        data[f"{prefix}-0-custom_operator"] = ">"
+        data[f"{prefix}-0-custom_threshold"] = "12"
+        data[f"{prefix}-0-custom_tolerance"] = "5"
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        alert_settings = Metric.objects.get(
             content_type=group_ct,
             object_id=str(group.pk),
             configuration="ping",
-        )
-        alert_settings = metric.alertsettings
-        FormSet = inlineformset_factory(
-            Metric,
-            AlertSettings,
-            form=DeviceGroupAlertSettingsForm,
-            fields=[
-                "is_active",
-                "custom_operator",
-                "custom_threshold",
-                "custom_tolerance",
-            ],
-            extra=0,
-            max_num=1,
-            can_delete=False,
-        )
-        data = {
-            "alertsettings-TOTAL_FORMS": "1",
-            "alertsettings-INITIAL_FORMS": "1",
-            "alertsettings-MIN_NUM_FORMS": "0",
-            "alertsettings-MAX_NUM_FORMS": "1",
-            "alertsettings-0-id": str(alert_settings.pk),
-            "alertsettings-0-metric": str(metric.pk),
-            "alertsettings-0-custom_operator": ">",
-            "alertsettings-0-custom_threshold": "20",
-            "alertsettings-0-custom_tolerance": "15",
-        }
-        formset = FormSet(data=data, instance=metric, prefix="alertsettings")
-        self.assertTrue(formset.is_valid(), formset.errors)
-        formset.save()
-        alert_settings.refresh_from_db()
-        self.assertFalse(alert_settings.is_active)
+        ).alertsettings
         self.assertEqual(alert_settings.custom_operator, ">")
-        self.assertEqual(alert_settings.custom_threshold, 20)
-        self.assertEqual(alert_settings.custom_tolerance, 15)
+        self.assertEqual(alert_settings.custom_threshold, 12)
+        self.assertEqual(alert_settings.custom_tolerance, 5)
+
+    def test_device_admin_alert_settings_inherit_from_group(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_alert = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        ).alertsettings
+        group_alert.custom_operator = ">"
+        group_alert.custom_threshold = 5
+        group_alert.custom_tolerance = 10
+        group_alert.save()
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_metric, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        device_alert = AlertSettings.objects.create(metric=device_metric)
+        url = reverse(
+            f"admin:{Device._meta.app_label}_{Device._meta.model_name}_change",
+            args=[device.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
+        prefix = f"{metric_model_name}-content_type-object_id-0-alertsettings-0"
+        self.assertEqual(data[f"{prefix}-custom_operator"], ">")
+        self.assertEqual(float(data[f"{prefix}-custom_threshold"]), 5)
+        self.assertEqual(data[f"{prefix}-custom_tolerance"], "10")
+        data[f"{prefix}-custom_tolerance"] = "11"
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        device_alert.refresh_from_db()
+        self.assertIsNone(
+            device_alert.custom_operator,
+            "Inherited group operator must not be pinned on the device",
+        )
+        self.assertIsNone(
+            device_alert.custom_threshold,
+            "Inherited group threshold must not be pinned on the device",
+        )
+        self.assertEqual(device_alert.custom_tolerance, 11)
+        group_alert.custom_threshold = 7
+        group_alert.save()
+        device_alert.refresh_from_db()
+        self.assertEqual(device_alert.threshold, 7)
+        with self.subTest("Clearing device custom values keeps group inheritance"):
+            response = self.client.get(url)
+            data = _admin_post_data(response)
+            for field in ("custom_operator", "custom_threshold", "custom_tolerance"):
+                data[f"{prefix}-{field}"] = ""
+            response = self.client.post(url, data)
+            self.assertEqual(response.status_code, 302)
+            self.assertTrue(AlertSettings.objects.filter(pk=device_alert.pk).exists())
+            device_alert.refresh_from_db()
+            self.assertIsNone(device_alert.custom_operator)
+            self.assertIsNone(device_alert.custom_threshold)
+            self.assertIsNone(device_alert.custom_tolerance)
+            self.assertEqual(device_alert.threshold, 7)
 
     def test_dashboard_map_on_index(self):
         url = reverse("admin:index")

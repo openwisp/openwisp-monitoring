@@ -1,5 +1,4 @@
 from django.contrib.contenttypes.models import ContentType
-from django.utils import timezone
 from swapper import load_model
 
 from ..utils import get_device_group_content_type
@@ -72,6 +71,51 @@ def get_default_is_active(check_type):
     return True
 
 
+def _create_missing_auto_checks(device, existing):
+    from .tasks import auto_create_check
+
+    Device = device.__class__
+    for check_type, name, _setting in app_settings.CHECK_CLASSES:
+        if check_type in existing or not get_default_is_active(check_type):
+            continue
+        auto_create_check(
+            model=Device._meta.model_name,
+            app_label=Device._meta.app_label,
+            object_id=str(device.pk),
+            check_type=check_type,
+            check_name=name,
+        )
+
+
+def _critical_check_types():
+    from ..device import settings as device_settings
+
+    critical_types = set()
+    for metric in device_settings.CRITICAL_DEVICE_METRICS:
+        if metric.get("key"):
+            critical_types.add(metric["key"])
+        if metric.get("check"):
+            critical_types.add(metric["check"])
+    return critical_types
+
+
+def _update_status_unknown(device):
+    DeviceMonitoring = load_model("device_monitoring", "DeviceMonitoring")
+    try:
+        device.monitoring.update_status("unknown")
+    except DeviceMonitoring.DoesNotExist:
+        pass
+
+
+def _save_check_is_active(device, check, is_active, critical_types):
+    if check.is_active == is_active:
+        return
+    check.is_active = is_active
+    check.save(update_fields=["is_active", "modified"])
+    if not is_active and check.check_type in critical_types:
+        _update_status_unknown(device)
+
+
 _GROUP_UNSET = object()
 
 
@@ -96,12 +140,17 @@ def sync_device_checks(device, group=_GROUP_UNSET, reset_unspecified=False):
     }
     if not group_checks:
         if reset_unspecified:
+            critical_types = _critical_check_types()
             for check in existing.values():
-                default = get_default_is_active(check.check_type)
-                if check.is_active != default:
-                    check.is_active = default
-                    check.save(update_fields=["is_active", "modified"])
+                _save_check_is_active(
+                    device,
+                    check,
+                    get_default_is_active(check.check_type),
+                    critical_types,
+                )
+            _create_missing_auto_checks(device, existing)
         return
+    critical_types = _critical_check_types()
     group_check_types = set()
     for group_check in group_checks:
         group_check_types.add(group_check.check_type)
@@ -116,13 +165,13 @@ def sync_device_checks(device, group=_GROUP_UNSET, reset_unspecified=False):
             )
             device_check.full_clean()
             device_check.save()
-        elif device_check.is_active != group_check.is_active:
-            device_check.is_active = group_check.is_active
-            device_check.save(update_fields=["is_active", "modified"])
+        else:
+            _save_check_is_active(
+                device, device_check, group_check.is_active, critical_types
+            )
     for check_type, device_check in existing.items():
-        if check_type not in group_check_types and device_check.is_active:
-            device_check.is_active = False
-            device_check.save(update_fields=["is_active", "modified"])
+        if check_type not in group_check_types:
+            _save_check_is_active(device, device_check, False, critical_types)
 
 
 def sync_group_devices(group):
@@ -153,23 +202,42 @@ def handle_group_check_saved(instance, created, **kwargs):
         sync_group_devices(group)
 
 
+def _disable_device_checks(group, check_types):
+    check_types = set(check_types)
+    if not check_types:
+        return
+    Device = load_model("config", "Device")
+    Check = load_model("check", "Check")
+    device_ct = ContentType.objects.get_for_model(Device)
+    critical_types = _critical_check_types()
+    for device in Device.objects.filter(group_id=group.pk).iterator():
+        for device_check in Check.objects.filter(
+            content_type=device_ct,
+            object_id=str(device.pk),
+            check_type__in=check_types,
+            is_active=True,
+        ).iterator():
+            _save_check_is_active(device, device_check, False, critical_types)
+
+
 def handle_group_check_deleted(instance, **kwargs):
     if not is_group_check(instance):
         return
     DeviceGroup = load_model("config", "DeviceGroup")
-    if not DeviceGroup.objects.filter(pk=instance.object_id).exists():
+    group = DeviceGroup.objects.filter(pk=instance.object_id).first()
+    if group is None:
         return
-    group = DeviceGroup.objects.get(pk=instance.object_id)
-    Device = load_model("config", "Device")
-    Check = load_model("check", "Check")
-    device_ct = ContentType.objects.get_for_model(Device)
-    for device in Device.objects.filter(group_id=group.pk).iterator():
-        Check.objects.filter(
-            content_type=device_ct,
-            object_id=str(device.pk),
-            check_type=instance.check_type,
-            is_active=True,
-        ).update(is_active=False, modified=timezone.now())
+    if not group_has_checks(group):
+        Device = load_model("config", "Device")
+        for device in Device.objects.filter(group_id=group.pk).iterator():
+            sync_device_checks(device, group=group, reset_unspecified=True)
+        return
+    _disable_device_checks(group, [instance.check_type])
+
+
+def disable_group_device_checks(instance, **kwargs):
+    group_check_types = get_group_checks(instance).values_list("check_type", flat=True)
+    _disable_device_checks(instance, group_check_types)
 
 
 def delete_group_checks(instance, **kwargs):

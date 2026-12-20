@@ -24,6 +24,8 @@ from swapper import get_model_name
 from openwisp_monitoring.monitoring.utils import (
     clean_timeseries_data_key,
     get_group_alert_settings,
+    invalidate_group_metric_cache,
+    is_group_metric,
 )
 from openwisp_utils.base import TimeStampedEditableModel
 
@@ -212,6 +214,12 @@ class AbstractMetric(TimeStampedEditableModel):
 
     @classmethod
     def invalidate_cache(cls, instance, *args, **kwargs):
+        if is_group_metric(instance):
+            invalidate_group_metric_cache(
+                instance.object_id,
+                configuration=instance.configuration,
+                key=instance.key,
+            )
         lookup = {
             "name": instance.name,
             "key": instance.key,
@@ -906,11 +914,18 @@ class AbstractAlertSettings(TimeStampedEditableModel):
         Metric.invalidate_cache(instance.metric)
 
     def full_clean(self, *args, **kwargs):
-        if self.custom_threshold == self.config_dict["threshold"]:
+        group = None if is_group_metric(self.metric) else self.group_alert_settings
+        if self.custom_threshold == self.config_dict["threshold"] or (
+            group is not None and self.custom_threshold == group.custom_threshold
+        ):
             self.custom_threshold = None
-        if self.custom_tolerance == self.config_dict["tolerance"]:
+        if self.custom_tolerance == self.config_dict["tolerance"] or (
+            group is not None and self.custom_tolerance == group.custom_tolerance
+        ):
             self.custom_tolerance = None
-        if self.custom_operator == self.config_dict["operator"]:
+        if self.custom_operator == self.config_dict["operator"] or (
+            group is not None and self.custom_operator == group.custom_operator
+        ):
             self.custom_operator = None
         return super().full_clean(*args, **kwargs)
 
@@ -953,12 +968,10 @@ class AbstractAlertSettings(TimeStampedEditableModel):
 
     @property
     def effective_is_active(self):
-        if not self.is_active:
-            return False
         group = self.group_alert_settings
-        if group is not None and not group.is_active:
-            return False
-        return True
+        if group is not None:
+            return group.is_active
+        return self.is_active
 
     def _value_crossed(self, current_value):
         threshold_value = self.threshold

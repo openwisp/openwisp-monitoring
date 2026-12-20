@@ -56,6 +56,17 @@ Organization = load_model("openwisp_users", "Organization")
 MapPage = load_model("device_monitoring", "Map")
 
 
+class CheckInlineForm(ModelForm):
+    def has_changed(self):
+        if self.instance._state.adding and not self.data.get(
+            self.add_prefix("check_type")
+        ):
+            params = self.data.get(self.add_prefix("params"))
+            if params is None or str(params).strip() in ("", "{}", "null"):
+                return False
+        return super().has_changed()
+
+
 class CheckInlineFormSet(BaseGenericInlineFormSet):
     def full_clean(self):
         for form in self.forms:
@@ -135,6 +146,7 @@ class DeactivatedDeviceReadOnlyInlinePermissionMixin(
 class CheckInline(DeactivatedDeviceReadOnlyInlinePermissionMixin, GenericStackedInline):
     model = Check
     extra = 0
+    form = CheckInlineForm
     formset = CheckInlineFormSet
     fields = [
         "is_active",
@@ -160,6 +172,7 @@ class CheckInline(DeactivatedDeviceReadOnlyInlinePermissionMixin, GenericStacked
 class DeviceGroupCheckInline(InlinePermissionMixin, GenericStackedInline):
     model = Check
     extra = 1
+    form = CheckInlineForm
     formset = CheckInlineFormSet
     fields = ["is_active", "check_type", "params"]
     inline_permission_suffix = "check_inline"
@@ -183,17 +196,24 @@ class AlertSettingsForm(ModelForm):
 
     def _post_clean(self):
         self.instance._delete_instance = False
-        if all(
-            self.cleaned_data[field] is None
-            for field in [
-                "custom_operator",
-                "custom_threshold",
-                "custom_tolerance",
-            ]
+        group_alert_settings = (
+            self.instance.group_alert_settings if self.instance.metric_id else None
+        )
+        if (
+            all(
+                self.cleaned_data[field] is None
+                for field in [
+                    "custom_operator",
+                    "custom_threshold",
+                    "custom_tolerance",
+                ]
+            )
+            and group_alert_settings is None
         ):
             # "_delete_instance" flag signifies that
             # the fields have been set to None by the
-            # user. Hence, the object should be deleted.
+            # user. Hence, the object should be deleted,
+            # unless the device inherits the group settings.
             self.instance._delete_instance = True
         super()._post_clean()
 

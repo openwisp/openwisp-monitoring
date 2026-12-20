@@ -5,8 +5,9 @@ from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError
+from django.db import IntegrityError, connection
 from django.test import TestCase, tag
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from freezegun import freeze_time
 from swapper import load_model
@@ -666,4 +667,90 @@ class TestModels(TestMonitoringMixin, TestCase):
             Metric.objects.filter(
                 content_type=group_ct, object_id=str(group.pk)
             ).exists()
+        )
+
+    def test_device_group_alert_settings_is_active(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_iperf3 = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="iperf3",
+        )
+        group_alert = group_iperf3.alertsettings
+        self.assertTrue(group_alert.is_active)
+        device = Device.objects.create(
+            name="test-device",
+            organization=org,
+            mac_address="00:11:22:33:44:55",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_iperf3, created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="iperf3",
+        )
+        self.assertTrue(created)
+        device_alert = AlertSettings(metric=device_iperf3, is_active=False)
+        device_alert.full_clean()
+        device_alert.save()
+        self.assertFalse(device_alert.is_active)
+        self.assertTrue(
+            device_alert.effective_is_active,
+            "Group is_active must be able to enable alerts for Iperf3",
+        )
+        group_alert.is_active = False
+        group_alert.save()
+        device_alert.refresh_from_db()
+        self.assertFalse(device_alert.effective_is_active)
+
+    def test_device_group_alert_settings_lookup_cached(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_ping = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        )
+        group_alert = group_ping.alertsettings
+        group_alert.custom_operator = ">"
+        group_alert.custom_threshold = 5
+        group_alert.custom_tolerance = 10
+        group_alert.save()
+        device = Device.objects.create(
+            name="test-device",
+            organization=org,
+            mac_address="00:11:22:33:44:56",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        device_alert = AlertSettings(metric=device_ping)
+        device_alert.full_clean()
+        device_alert.save()
+        # Warm the cached group alert settings lookup.
+        self.assertEqual(device_alert.threshold, 5)
+        metric_table = Metric._meta.db_table
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(device_alert.threshold, 5)
+            self.assertEqual(device_alert.operator, ">")
+            self.assertEqual(device_alert.tolerance, 10)
+            self.assertTrue(device_alert.effective_is_active)
+            device_alert._is_crossed_by(10)
+        metric_queries = [
+            query["sql"]
+            for query in queries.captured_queries
+            if metric_table in query["sql"]
+        ]
+        self.assertEqual(
+            metric_queries,
+            [],
+            "Group alert settings lookup must be cached per metric group",
         )

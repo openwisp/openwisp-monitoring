@@ -100,16 +100,22 @@ The **Checks** section defines the checks applied to devices in the group:
 - Checks not present in the group configuration are disabled on devices in
   the group.
 - Group checks cannot be deleted from the administration page; disable
-  them instead. If a group has no checks configured, existing device
-  checks are left unchanged and the automatic check creation settings
-  apply.
+  them instead. If a group has no checks configured (for example, a newly
+  created group or a group whose checks have been removed
+  programmatically), the automatic check creation settings apply: existing
+  device checks are reset to their automatic defaults and any missing
+  automatic checks are created.
 
 The **Alert Settings** section allows configuring ``is_active``,
 ``operator``, ``threshold`` and ``tolerance`` for each metric at the group
 level. Empty device-level custom alert settings inherit the values
 configured on the group and fall back to the metric defaults when the
 group does not customize them. Non-empty device-level custom values always
-override the group configuration.
+override the group configuration, while values equal to the group
+configuration remain inherited rather than becoming device overrides. For
+devices belonging to a group that configures alert settings for a metric,
+the group's ``is_active`` setting controls whether alerts for that metric
+are enabled; otherwise the device-level ``is_active`` setting applies.
 
 How is Historical Data Handled?
 -------------------------------
