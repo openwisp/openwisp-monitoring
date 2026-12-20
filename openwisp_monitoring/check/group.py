@@ -279,6 +279,8 @@ def handle_group_check_deleted(instance, **kwargs):
 
 
 def reset_group_device_checks(instance, **kwargs):
+    if not group_has_checks(instance):
+        return
     Device = load_model("config", "Device")
     for device in Device.objects.filter(group_id=instance.pk).iterator():
         sync_device_checks(device, group=None, reset_unspecified=True)

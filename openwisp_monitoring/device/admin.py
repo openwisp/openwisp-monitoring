@@ -31,7 +31,6 @@ from openwisp_users.multitenancy import MultitenantAdminMixin
 from openwisp_utils.admin import ReadOnlyAdmin
 
 from ..monitoring.admin import MetricAdmin
-from ..monitoring.utils import ensure_group_metrics
 from ..settings import MONITORING_API_BASEURL, MONITORING_API_URLCONF
 from . import settings as app_settings
 from .exportable import DeviceMonitoringResource
@@ -172,7 +171,7 @@ class CheckInline(DeactivatedDeviceReadOnlyInlinePermissionMixin, GenericStacked
 class DeviceGroupCheckInlineForm(CheckInlineForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if self.instance and self.instance.pk:
+        if self.instance and not self.instance._state.adding:
             self.fields["check_type"].disabled = True
 
 
@@ -193,7 +192,11 @@ class DeviceGroupCheckInline(InlinePermissionMixin, GenericStackedInline):
 class AlertSettingsForm(ModelForm):
     def __init__(self, *args, **kwargs):
         instance = kwargs.get("instance")
+        self._original_is_active = None
+        self._original_is_active_overridden = None
         if instance:
+            self._original_is_active = instance.is_active
+            self._original_is_active_overridden = instance.is_active_overridden
             kwargs["initial"] = {
                 "custom_tolerance": instance.tolerance,
                 "custom_operator": instance.operator,
@@ -237,6 +240,9 @@ class AlertSettingsForm(ModelForm):
         instance = super().save(commit=False)
         if "is_active" in self.changed_data:
             instance.is_active_overridden = True
+        elif self._original_is_active is not None:
+            instance.is_active = self._original_is_active
+            instance.is_active_overridden = self._original_is_active_overridden
         if commit:
             instance.save()
             self.save_m2m()
@@ -367,12 +373,6 @@ class DeviceGroupAdmin(BaseDeviceGroupAdmin, NestedModelAdmin):
         DeviceGroupCheckInline,
         DeviceGroupMetricInline,
     ]
-
-    def change_view(self, request, object_id, form_url="", extra_context=None):
-        group = self.get_object(request, object_id)
-        if group is not None and self.has_view_or_change_permission(request, group):
-            ensure_group_metrics(group)
-        return super().change_view(request, object_id, form_url, extra_context)
 
 
 class DeviceAdmin(BaseDeviceAdmin, NestedModelAdmin):

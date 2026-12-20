@@ -675,6 +675,25 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
         )
         self.assertTrue(all(device_checks.values_list("is_active", flat=True)))
 
+    def test_empty_group_deletion_does_not_reset_device_checks(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Empty", organization=org)
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping = Check.objects.get(
+            content_type=device_ct,
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        device_ping.is_active = False
+        device_ping.save()
+        group.delete()
+        device_ping.refresh_from_db()
+        self.assertFalse(
+            device_ping.is_active,
+            "Deleting a group without checks must not re-enable device checks",
+        )
+
     def test_device_group_reset_restores_auto_checks(self):
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)

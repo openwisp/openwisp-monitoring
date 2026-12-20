@@ -269,7 +269,8 @@ class TestAdmin(
         group_ping = Check.objects.create(
             name="Ping", check_type=self._PING, content_object=group
         )
-        device = self._create_device(organization=org, group=group)
+        with self.captureOnCommitCallbacks(execute=True):
+            device = self._create_device(organization=org, group=group)
         url = reverse(
             f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
             args=[group.pk],
@@ -478,6 +479,46 @@ class TestAdmin(
             device_alert.refresh_from_db()
             self.assertFalse(device_alert.is_active)
             self.assertFalse(device_alert.effective_is_active)
+
+    def test_device_admin_iperf3_save_does_not_pin_group_effective_is_active(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_alert = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="iperf3",
+        ).alertsettings
+        group_alert.is_active = True
+        group_alert.save()
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        Metric.objects.filter(content_type=device_ct, object_id=str(device.pk)).delete()
+        device_iperf3, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="iperf3",
+        )
+        device_alert = AlertSettings.objects.create(
+            metric=device_iperf3, is_active=False
+        )
+        self.assertTrue(device_alert.effective_is_active)
+        url = reverse(
+            f"admin:{Device._meta.app_label}_{Device._meta.model_name}_change",
+            args=[device.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
+        prefix = f"{metric_model_name}-content_type-object_id-0-alertsettings-0"
+        self.assertEqual(data[f"{prefix}-is_active"], "on")
+        data[f"{prefix}-custom_tolerance"] = "5"
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        device_alert.refresh_from_db()
+        self.assertFalse(device_alert.is_active)
+        self.assertFalse(device_alert.is_active_overridden)
+        self.assertTrue(device_alert.effective_is_active)
 
     def test_dashboard_map_on_index(self):
         url = reverse("admin:index")
