@@ -415,6 +415,15 @@ class TestAdmin(
             self.assertIsNone(device_alert.custom_threshold)
             self.assertIsNone(device_alert.custom_tolerance)
             self.assertEqual(device_alert.threshold, 7)
+        with self.subTest("Unchecking device alert is_active disables alerts"):
+            response = self.client.get(url)
+            data = _admin_post_data(response)
+            data.pop(f"{prefix}-is_active", None)
+            response = self.client.post(url, data)
+            self.assertEqual(response.status_code, 302)
+            device_alert.refresh_from_db()
+            self.assertFalse(device_alert.is_active)
+            self.assertFalse(device_alert.effective_is_active)
 
     def test_dashboard_map_on_index(self):
         url = reverse("admin:index")

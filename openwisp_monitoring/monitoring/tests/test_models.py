@@ -706,6 +706,80 @@ class TestModels(TestMonitoringMixin, TestCase):
         device_alert.refresh_from_db()
         self.assertFalse(device_alert.effective_is_active)
 
+    def test_device_group_alert_device_disable_overrides_group(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_alert = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        ).alertsettings
+        self.assertTrue(group_alert.is_active)
+        device = Device.objects.create(
+            name="disabled-alert-device",
+            organization=org,
+            mac_address="00:11:22:33:44:57",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        device_alert = AlertSettings(metric=device_ping, is_active=False)
+        device_alert.full_clean()
+        device_alert.save()
+        self.assertFalse(device_alert.effective_is_active)
+        device_alert.is_active = True
+        device_alert.save()
+        group_alert.is_active = False
+        group_alert.save()
+        device_alert.refresh_from_db()
+        self.assertFalse(device_alert.effective_is_active)
+
+    def test_device_alert_can_override_group_with_metric_default(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_alert = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        ).alertsettings
+        group_alert.custom_threshold = 7
+        group_alert.custom_operator = ">"
+        group_alert.custom_tolerance = 10
+        group_alert.save()
+        device = Device.objects.create(
+            name="default-override-device",
+            organization=org,
+            mac_address="00:11:22:33:44:58",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        device_alert = AlertSettings(
+            metric=device_ping,
+            custom_threshold=1,
+            custom_operator="<",
+            custom_tolerance=30,
+        )
+        device_alert.full_clean()
+        device_alert.save()
+        device_alert.refresh_from_db()
+        self.assertEqual(device_alert.custom_threshold, 1)
+        self.assertEqual(device_alert.custom_operator, "<")
+        self.assertEqual(device_alert.custom_tolerance, 30)
+        self.assertEqual(device_alert.threshold, 1)
+        self.assertEqual(device_alert.operator, "<")
+        self.assertEqual(device_alert.tolerance, 30)
+
     def test_device_group_alert_settings_lookup_cached(self):
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)

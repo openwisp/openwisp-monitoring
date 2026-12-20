@@ -868,6 +868,9 @@ class AbstractAlertSettings(TimeStampedEditableModel):
         "an alert is sent? A value of zero means the alert is sent immediately"
     )
     _ALERTSETTINGS_OPERATORS = (("<", _("less than")), (">", _("greater than")))
+    # Iperf3 creates device alert settings with is_active=False by default;
+    # a group's is_active=True is allowed to enable those default-off rows.
+    _DEFAULT_INACTIVE_CONFIGURATIONS = {"iperf3"}
     is_active = models.BooleanField(
         _("Alerts enabled"),
         default=True,
@@ -915,18 +918,15 @@ class AbstractAlertSettings(TimeStampedEditableModel):
 
     def full_clean(self, *args, **kwargs):
         group = None if is_group_metric(self.metric) else self.group_alert_settings
-        if self.custom_threshold == self.config_dict["threshold"] or (
-            group is not None and self.custom_threshold == group.custom_threshold
-        ):
-            self.custom_threshold = None
-        if self.custom_tolerance == self.config_dict["tolerance"] or (
-            group is not None and self.custom_tolerance == group.custom_tolerance
-        ):
-            self.custom_tolerance = None
-        if self.custom_operator == self.config_dict["operator"] or (
-            group is not None and self.custom_operator == group.custom_operator
-        ):
-            self.custom_operator = None
+        config = self.config_dict
+        for field in ("threshold", "tolerance", "operator"):
+            custom_field = f"custom_{field}"
+            group_value = None
+            if group is not None:
+                group_value = getattr(group, custom_field)
+            inherited_value = group_value if group_value is not None else config[field]
+            if getattr(self, custom_field) == inherited_value:
+                setattr(self, custom_field, None)
         return super().full_clean(*args, **kwargs)
 
     @property
@@ -969,9 +969,13 @@ class AbstractAlertSettings(TimeStampedEditableModel):
     @property
     def effective_is_active(self):
         group = self.group_alert_settings
-        if group is not None:
-            return group.is_active
-        return self.is_active
+        if group is None:
+            return self.is_active
+        if not group.is_active:
+            return False
+        if self.is_active:
+            return True
+        return self.metric.configuration in self._DEFAULT_INACTIVE_CONFIGURATIONS
 
     def _value_crossed(self, current_value):
         threshold_value = self.threshold
