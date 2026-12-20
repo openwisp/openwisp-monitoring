@@ -25,11 +25,13 @@ from swapper import load_model
 
 from openwisp_controller.config.admin import DeactivatedDeviceReadOnlyMixin
 from openwisp_controller.config.admin import DeviceAdmin as BaseDeviceAdmin
+from openwisp_controller.config.admin import DeviceGroupAdmin as BaseDeviceGroupAdmin
 from openwisp_controller.geo.admin import DeviceLocationInline
 from openwisp_users.multitenancy import MultitenantAdminMixin
 from openwisp_utils.admin import ReadOnlyAdmin
 
 from ..monitoring.admin import MetricAdmin
+from ..monitoring.utils import ensure_group_metrics
 from ..settings import MONITORING_API_BASEURL, MONITORING_API_URLCONF
 from . import settings as app_settings
 from .exportable import DeviceMonitoringResource
@@ -46,6 +48,7 @@ DeviceMonitoring = load_model("device_monitoring", "DeviceMonitoring")
 AlertSettings = load_model("monitoring", "AlertSettings")
 Chart = load_model("monitoring", "Chart")
 Device = load_model("config", "Device")
+DeviceGroup = load_model("config", "DeviceGroup")
 Metric = load_model("monitoring", "Metric")
 Notification = load_model("openwisp_notifications", "Notification")
 Check = load_model("check", "Check")
@@ -154,6 +157,19 @@ class CheckInline(DeactivatedDeviceReadOnlyInlinePermissionMixin, GenericStacked
         return super().get_readonly_fields(request, obj)
 
 
+class DeviceGroupCheckInline(InlinePermissionMixin, GenericStackedInline):
+    model = Check
+    extra = 1
+    formset = CheckInlineFormSet
+    fields = ["is_active", "check_type", "params"]
+    inline_permission_suffix = "check_inline"
+    can_delete = False
+    sortable_options = {"disabled": True}
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
 class AlertSettingsForm(ModelForm):
     def __init__(self, *args, **kwargs):
         instance = kwargs.get("instance")
@@ -188,6 +204,18 @@ class AlertSettingsForm(ModelForm):
         return super().save(commit)
 
 
+class DeviceGroupAlertSettingsForm(ModelForm):
+    def __init__(self, *args, **kwargs):
+        instance = kwargs.get("instance")
+        if instance:
+            kwargs["initial"] = {
+                "custom_tolerance": instance.tolerance,
+                "custom_operator": instance.operator,
+                "custom_threshold": instance.threshold,
+            }
+        super().__init__(*args, **kwargs)
+
+
 class AlertSettingsInline(InlinePermissionMixin, NestedStackedInline):
     model = AlertSettings
     extra = 1
@@ -198,6 +226,47 @@ class AlertSettingsInline(InlinePermissionMixin, NestedStackedInline):
 
     def get_queryset(self, request):
         return super().get_queryset(request).order_by("created")
+
+
+class DeviceGroupAlertSettingsInline(InlinePermissionMixin, NestedStackedInline):
+    model = AlertSettings
+    extra = 0
+    max_num = 1
+    exclude = ["created", "modified"]
+    form = DeviceGroupAlertSettingsForm
+    inline_permission_suffix = "alertsettings_inline"
+    can_delete = False
+    sortable_options = {"disabled": True}
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class DeviceGroupMetricInline(InlinePermissionMixin, NestedGenericStackedInline):
+    model = Metric
+    extra = 0
+    inlines = [DeviceGroupAlertSettingsInline]
+    fields = ["name"]
+    readonly_fields = ["name"]
+    # Explicitly changed name from Metrics to Alert Settings
+    verbose_name = _("Alert Settings")
+    verbose_name_plural = verbose_name
+    inline_permission_suffix = "alertsettings_inline"
+    sortable_options = {"disabled": True}
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .filter(alertsettings__isnull=False)
+            .order_by("name")
+        )
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 class MetricInline(
@@ -252,6 +321,19 @@ class MetricInline(
         # We need to restrict the users from deleting the 'metrics' since
         # they're created by the system automatically with default 'alertsettings'
         return False
+
+
+class DeviceGroupAdmin(BaseDeviceGroupAdmin, NestedModelAdmin):
+    inlines = [
+        DeviceGroupCheckInline,
+        DeviceGroupMetricInline,
+    ]
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        group = self.get_object(request, object_id)
+        if group is not None:
+            ensure_group_metrics(group)
+        return super().change_view(request, object_id, form_url, extra_context)
 
 
 class DeviceAdmin(BaseDeviceAdmin, NestedModelAdmin):
@@ -691,6 +773,8 @@ DeviceLocationInline.media = property(patch_device_location_inline)
 
 admin.site.unregister(Device)
 admin.site.register(Device, DeviceAdminExportable)
+admin.site.unregister(DeviceGroup)
+admin.site.register(DeviceGroup, DeviceGroupAdmin)
 
 if app_settings.WIFI_SESSIONS_ENABLED:
     admin.site.register(WifiSession, WifiSessionAdmin)

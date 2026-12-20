@@ -82,6 +82,35 @@ page as shown below:
     :target: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/1.1/inline-permissions.png
     :align: center
 
+Customizing Checks and Alert Settings per Device Group
+------------------------------------------------------
+
+The **Device Group** administration page includes **Checks** and **Alert
+Settings** sections, which allow configuring monitoring defaults for all
+the devices belonging to the group.
+
+The **Checks** section defines the checks applied to devices in the group:
+
+- Adding a check creates the corresponding check on existing devices in
+  the group and on devices added later.
+- ``is_active`` controls whether the check runs. Disabling a group check
+  disables the check on all devices in the group.
+- ``params`` are inherited by device checks which have empty ``params``.
+  Non-empty device-level ``params`` override the group-level parameters.
+- Checks not present in the group configuration are disabled on devices in
+  the group.
+- Group checks cannot be deleted from the administration page; disable
+  them instead. If a group has no checks configured, existing device
+  checks are left unchanged and the automatic check creation settings
+  apply.
+
+The **Alert Settings** section allows configuring ``is_active``,
+``operator``, ``threshold`` and ``tolerance`` for each metric at the group
+level. Empty device-level custom alert settings inherit the values
+configured on the group and fall back to the metric defaults when the
+group does not customize them. Non-empty device-level custom values always
+override the group configuration.
+
 How is Historical Data Handled?
 -------------------------------
 

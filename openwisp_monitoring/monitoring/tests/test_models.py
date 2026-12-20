@@ -23,6 +23,8 @@ ten_minutes_ago = start_time - timedelta(minutes=10)
 Metric = load_model("monitoring", "Metric")
 AlertSettings = load_model("monitoring", "AlertSettings")
 Notification = load_model("openwisp_notifications", "Notification")
+Device = load_model("config", "Device")
+DeviceGroup = load_model("config", "DeviceGroup")
 
 
 class TestModels(TestMonitoringMixin, TestCase):
@@ -580,3 +582,88 @@ class TestModels(TestMonitoringMixin, TestCase):
         self.assertEqual(m.field_name, "test_related_3")
         # alert_field same as field_name
         self.assertEqual(m.alert_field, "test_related_3")
+
+    def test_device_group_alert_settings_resolution(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_ping = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        )
+        group_alert = group_ping.alertsettings
+        group_alert.custom_operator = ">"
+        group_alert.custom_threshold = 5
+        group_alert.custom_tolerance = 10
+        group_alert.is_active = False
+        group_alert.full_clean()
+        group_alert.save()
+
+        device = Device.objects.create(
+            name="test-device",
+            organization=org,
+            mac_address="00:11:22:33:44:55",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping, created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        self.assertTrue(created)
+        device_alert = AlertSettings(metric=device_ping)
+        device_alert.full_clean()
+        device_alert.save()
+        self.assertIsNone(device_alert.custom_threshold)
+        self.assertEqual(device_alert.threshold, 5)
+        self.assertEqual(device_alert.operator, ">")
+        self.assertEqual(device_alert.tolerance, 10)
+        self.assertFalse(device_alert.effective_is_active)
+
+        with self.subTest("Device custom values override group values"):
+            device_alert.custom_threshold = 3
+            device_alert.save()
+            self.assertEqual(device_alert.threshold, 3)
+            self.assertEqual(device_alert.operator, ">")
+            self.assertEqual(device_alert.tolerance, 10)
+
+        with self.subTest("Group falls back to metric defaults"):
+            group_alert.custom_operator = None
+            group_alert.custom_threshold = None
+            group_alert.custom_tolerance = None
+            group_alert.is_active = True
+            group_alert.save()
+            device_alert.custom_threshold = None
+            device_alert.save()
+            self.assertEqual(device_alert.threshold, 1)
+            self.assertEqual(device_alert.operator, "<")
+            self.assertEqual(device_alert.tolerance, 30)
+            self.assertTrue(device_alert.effective_is_active)
+
+    def test_device_group_metrics_created_and_deleted_with_group(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_metrics = Metric.objects.filter(
+            content_type=group_ct, object_id=str(group.pk)
+        )
+        self.assertTrue(group_metrics.exists())
+        for configuration in [
+            "ping",
+            "config_applied",
+            "cpu",
+            "disk",
+            "memory",
+            "iperf3",
+        ]:
+            metric = group_metrics.filter(configuration=configuration).first()
+            self.assertIsNotNone(metric, f"Missing group metric {configuration}")
+            self.assertTrue(AlertSettings.objects.filter(metric=metric).exists())
+        group.delete()
+        self.assertFalse(
+            Metric.objects.filter(
+                content_type=group_ct, object_id=str(group.pk)
+            ).exists()
+        )

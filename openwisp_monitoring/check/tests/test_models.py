@@ -1,6 +1,7 @@
 from datetime import date, timedelta
 from unittest.mock import patch
 
+from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
 from django.test import TransactionTestCase, tag
 from django.utils.timezone import now
@@ -10,13 +11,14 @@ from swapper import load_model
 from ...device.tests import TestDeviceMonitoringMixin
 from .. import settings as app_settings
 from ..classes import ConfigApplied, Iperf3, Ping, WifiClients
-from ..tasks import auto_create_check
+from ..tasks import auto_create_check, run_checks
 from . import AutoWifiClientCheck
 
 Check = load_model("check", "Check")
 Metric = load_model("monitoring", "Metric")
 AlertSettings = load_model("monitoring", "AlertSettings")
 Device = load_model("config", "device")
+DeviceGroup = load_model("config", "DeviceGroup")
 Notification = load_model("openwisp_notifications", "Notification")
 
 
@@ -408,3 +410,127 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
         self.assertEqual(result, 0)
         self.assertFalse(metric.is_healthy)
         self.assertEqual(d.monitoring.status, "problem")
+
+    def test_device_group_check_params_and_is_active(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping",
+            check_type=self._PING,
+            content_object=group,
+            params={"count": 2},
+        )
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_checks = Check.objects.filter(
+            content_type=device_ct, object_id=str(device.pk)
+        )
+        self.assertEqual(device_checks.count(), 1)
+        device_ping = device_checks.get()
+        self.assertEqual(device_ping.params, {})
+        self.assertEqual(device_ping.effective_params, {"count": 2})
+        self.assertEqual(device_ping.check_instance.params, {"count": 2})
+        self.assertTrue(device_ping.is_active)
+        self.assertTrue(device_ping.effective_is_active)
+
+        with self.subTest("Device params override group params"):
+            device_ping.params = {"count": 5}
+            device_ping.save()
+            device_ping = Check.objects.get(pk=device_ping.pk)
+            self.assertEqual(device_ping.effective_params, {"count": 5})
+            self.assertEqual(device_ping.check_instance.params, {"count": 5})
+
+        with self.subTest("Group params apply when device params are default"):
+            device_ping.params = {}
+            device_ping.save()
+            group_ping.params = {"count": 7}
+            group_ping.save()
+            device_ping = Check.objects.get(pk=device_ping.pk)
+            self.assertEqual(device_ping.effective_params, {"count": 7})
+            self.assertEqual(device_ping.check_instance.params, {"count": 7})
+
+        with self.subTest("Group is_active is applied to device checks"):
+            group_ping.is_active = False
+            group_ping.save()
+            device_ping.refresh_from_db()
+            self.assertFalse(device_ping.is_active)
+            self.assertFalse(device_ping.effective_is_active)
+            group_ping.is_active = True
+            group_ping.save()
+            device_ping.refresh_from_db()
+            self.assertTrue(device_ping.is_active)
+            self.assertTrue(device_ping.effective_is_active)
+
+    def test_device_group_check_sync_and_group_change(self):
+        org = self._create_org()
+        group1 = DeviceGroup.objects.create(name="Group 1", organization=org)
+        group2 = DeviceGroup.objects.create(name="Group 2", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group1
+        )
+        device = self._create_device(organization=org, group=group1)
+        device_ct = ContentType.objects.get_for_model(Device)
+        extra_check = Check.objects.create(
+            name="WiFi Clients",
+            check_type=self._WIFI_CLIENTS,
+            content_object=device,
+        )
+        self.assertTrue(extra_check.is_active)
+        group_ping.save()
+        extra_check.refresh_from_db()
+        self.assertFalse(
+            extra_check.is_active,
+            "Checks missing from the group configuration must be disabled",
+        )
+
+        Check.objects.create(
+            name="Configuration Applied",
+            check_type=self._CONFIG_APPLIED,
+            content_object=group2,
+        )
+        device.group = group2
+        device.save()
+        device_checks = {
+            check.check_type: check
+            for check in Check.objects.filter(
+                content_type=device_ct, object_id=str(device.pk)
+            )
+        }
+        self.assertEqual(
+            set(device_checks),
+            {self._PING, self._CONFIG_APPLIED, self._WIFI_CLIENTS},
+        )
+        self.assertFalse(device_checks[self._PING].is_active)
+        self.assertTrue(device_checks[self._CONFIG_APPLIED].is_active)
+
+    def test_group_check_not_executed_and_removed_with_group(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping = Check.objects.get(
+            content_type=device_ct,
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        with patch("openwisp_monitoring.check.tasks.perform_check.delay") as mocked:
+            run_checks()
+        checked_ids = [call.args[0] for call in mocked.call_args_list]
+        self.assertIn(device_ping.pk, checked_ids)
+        self.assertNotIn(group_ping.pk, checked_ids)
+        with patch(f"{self._PING}.check") as mocked_check:
+            self.assertIsNone(group_ping.perform_check())
+        mocked_check.assert_not_called()
+
+        group_ping.delete()
+        device_ping.refresh_from_db()
+        self.assertFalse(
+            device_ping.is_active,
+            "Deleting a group check must disable its device checks",
+        )
+        group.delete()
+        self.assertFalse(Check.objects.filter(pk=group_ping.pk).exists())
+        self.assertTrue(Check.objects.filter(pk=device_ping.pk).exists())

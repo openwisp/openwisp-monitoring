@@ -6,6 +6,7 @@ from django.contrib.contenttypes.forms import generic_inlineformset_factory
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import connection
+from django.forms.models import inlineformset_factory
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils.timezone import datetime, now, timedelta
@@ -18,7 +19,7 @@ from openwisp_controller.geo.tests.utils import TestGeoMixin
 from openwisp_users.tests.utils import TestMultitenantAdminMixin
 
 from ...check.settings import CHECK_CLASSES
-from ..admin import CheckInline, CheckInlineFormSet
+from ..admin import CheckInline, CheckInlineFormSet, DeviceGroupAlertSettingsForm
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
 Chart = load_model("monitoring", "Chart")
@@ -34,6 +35,7 @@ Check = load_model("check", "Check")
 ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 # needed for config.geo
 Device = load_model("config", "Device")
+DeviceGroup = load_model("config", "DeviceGroup")
 DeviceLocation = load_model("geo", "DeviceLocation")
 Location = load_model("geo", "Location")
 # model_name changes if swapped
@@ -134,6 +136,101 @@ class TestAdmin(
         self.assertContains(response, "http://testserver/api")
         self.assertContains(response, check.name)
         self.assertContains(response, check.params)
+
+    def test_device_group_monitoring_inlines(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+            args=[group.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "check-content_type-object_id-0-is_active")
+        self.assertContains(response, "check-content_type-object_id-0-params")
+        self.assertContains(response, "alertsettings-0-is_active")
+        self.assertContains(response, "alertsettings-0-custom_operator")
+        self.assertContains(response, "alertsettings-0-custom_threshold")
+        self.assertContains(response, "alertsettings-0-custom_tolerance")
+
+    def test_device_group_monitoring_inlines_post(self):
+        org = self._create_org()
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_add"
+        )
+        group_check_prefix = f"{check_model_name}-content_type-object_id"
+        group_metric_prefix = f"{metric_model_name}-content_type-object_id"
+        data = {
+            "name": "Routers",
+            "organization": str(org.pk),
+            "description": "",
+            "context": "{}",
+            "meta_data": "{}",
+            f"{group_check_prefix}-TOTAL_FORMS": "1",
+            f"{group_check_prefix}-INITIAL_FORMS": "0",
+            f"{group_check_prefix}-MIN_NUM_FORMS": "0",
+            f"{group_check_prefix}-MAX_NUM_FORMS": "1000",
+            f"{group_check_prefix}-0-is_active": "on",
+            f"{group_check_prefix}-0-check_type": self._PING,
+            f"{group_check_prefix}-0-params": '{"count": 3}',
+            f"{group_metric_prefix}-TOTAL_FORMS": "0",
+            f"{group_metric_prefix}-INITIAL_FORMS": "0",
+            f"{group_metric_prefix}-MIN_NUM_FORMS": "0",
+            f"{group_metric_prefix}-MAX_NUM_FORMS": "1000",
+        }
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        group = DeviceGroup.objects.get(name="Routers", organization=org)
+        group_check = Check.objects.get(
+            content_type=ContentType.objects.get_for_model(DeviceGroup),
+            object_id=str(group.pk),
+            check_type=self._PING,
+        )
+        self.assertEqual(group_check.params, {"count": 3})
+
+    def test_device_group_alert_settings_form(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        metric = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        )
+        alert_settings = metric.alertsettings
+        FormSet = inlineformset_factory(
+            Metric,
+            AlertSettings,
+            form=DeviceGroupAlertSettingsForm,
+            fields=[
+                "is_active",
+                "custom_operator",
+                "custom_threshold",
+                "custom_tolerance",
+            ],
+            extra=0,
+            max_num=1,
+            can_delete=False,
+        )
+        data = {
+            "alertsettings-TOTAL_FORMS": "1",
+            "alertsettings-INITIAL_FORMS": "1",
+            "alertsettings-MIN_NUM_FORMS": "0",
+            "alertsettings-MAX_NUM_FORMS": "1",
+            "alertsettings-0-id": str(alert_settings.pk),
+            "alertsettings-0-metric": str(metric.pk),
+            "alertsettings-0-custom_operator": ">",
+            "alertsettings-0-custom_threshold": "20",
+            "alertsettings-0-custom_tolerance": "15",
+        }
+        formset = FormSet(data=data, instance=metric, prefix="alertsettings")
+        self.assertTrue(formset.is_valid(), formset.errors)
+        formset.save()
+        alert_settings.refresh_from_db()
+        self.assertFalse(alert_settings.is_active)
+        self.assertEqual(alert_settings.custom_operator, ">")
+        self.assertEqual(alert_settings.custom_threshold, 20)
+        self.assertEqual(alert_settings.custom_tolerance, 15)
 
     def test_dashboard_map_on_index(self):
         url = reverse("admin:index")

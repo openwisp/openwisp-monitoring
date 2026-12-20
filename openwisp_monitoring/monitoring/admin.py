@@ -6,6 +6,8 @@ from swapper import load_model
 
 from openwisp_utils.admin import TimeReadonlyAdminMixin
 
+from ..utils import get_device_group_content_type
+
 Chart = load_model("monitoring", "Chart")
 Metric = load_model("monitoring", "Metric")
 AlertSettings = load_model("monitoring", "AlertSettings")
@@ -72,3 +74,10 @@ class MetricAdmin(TimeReadonlyAdminMixin, VersionAdmin):
         if model == Chart:
             options["follow"] = (*options["follow"], "metric")
         return super().reversion_register(model, **options)
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .exclude(content_type=get_device_group_content_type())
+        )

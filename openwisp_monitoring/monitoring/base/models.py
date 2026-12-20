@@ -21,7 +21,10 @@ from pytz import timezone as tz
 from pytz import utc
 from swapper import get_model_name
 
-from openwisp_monitoring.monitoring.utils import clean_timeseries_data_key
+from openwisp_monitoring.monitoring.utils import (
+    clean_timeseries_data_key,
+    get_group_alert_settings,
+)
 from openwisp_utils.base import TimeStampedEditableModel
 
 from ...db import default_chart_query, timeseries_db
@@ -363,7 +366,7 @@ class AbstractMetric(TimeStampedEditableModel):
         # to send an alert.
         if (
             not (first_time and self.is_healthy_tolerant)
-            and alert_settings.is_active
+            and alert_settings.effective_is_active
             and send_alert
         ):
             self._notify_users(notification_type, alert_settings)
@@ -918,22 +921,44 @@ class AbstractAlertSettings(TimeStampedEditableModel):
         )
 
     @property
+    def group_alert_settings(self):
+        return get_group_alert_settings(self)
+
+    @property
     def threshold(self):
-        if self.custom_threshold is None:
-            return self.config_dict["threshold"]
-        return self.custom_threshold
+        if self.custom_threshold is not None:
+            return self.custom_threshold
+        group = self.group_alert_settings
+        if group is not None and group.custom_threshold is not None:
+            return group.custom_threshold
+        return self.config_dict["threshold"]
 
     @property
     def tolerance(self):
-        if self.custom_tolerance is None:
-            return self.config_dict["tolerance"]
-        return self.custom_tolerance
+        if self.custom_tolerance is not None:
+            return self.custom_tolerance
+        group = self.group_alert_settings
+        if group is not None and group.custom_tolerance is not None:
+            return group.custom_tolerance
+        return self.config_dict["tolerance"]
 
     @property
     def operator(self):
-        if self.custom_operator is None:
-            return self.config_dict["operator"]
-        return self.custom_operator
+        if self.custom_operator is not None:
+            return self.custom_operator
+        group = self.group_alert_settings
+        if group is not None and group.custom_operator is not None:
+            return group.custom_operator
+        return self.config_dict["operator"]
+
+    @property
+    def effective_is_active(self):
+        if not self.is_active:
+            return False
+        group = self.group_alert_settings
+        if group is not None and not group.is_active:
+            return False
+        return True
 
     def _value_crossed(self, current_value):
         threshold_value = self.threshold
