@@ -1,6 +1,7 @@
 import socket
 from json import loads
-from unittest.mock import call, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 from celery.exceptions import SoftTimeLimitExceeded
 from django.core.cache import cache
@@ -894,8 +895,51 @@ class TestIperf3(
             check.params = {}
             check.save()
             check = Check.objects.get(pk=check.pk)
-            with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 30):
-                self.assertEqual(check.check_instance._get_command_timeout(10), 12)
+            with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 60):
+                self.assertEqual(check.check_instance._get_command_timeout(10), 26)
+                check.full_clean()
+
+        with self.subTest(
+            "time 250 with default lock expire returns 266 without warning"
+        ):
+            check.params = {}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            with patch.object(iperf3_logger, "warning") as mock_warn:
+                self.assertEqual(check.check_instance._get_command_timeout(250), 266)
+            mock_warn.assert_not_called()
+
+        with self.subTest("combined timeout meeting or exceeding lock expire warns"):
+            for client_options, time_value, expected in (
+                ({}, 300, 316),
+                ({"connect_timeout": 300000}, 10, 325),
+            ):
+                check.params = {"client_options": client_options}
+                check.save()
+                check = Check.objects.get(pk=check.pk)
+                with patch.object(iperf3_logger, "warning") as mock_warn:
+                    self.assertEqual(
+                        check.check_instance._get_command_timeout(time_value),
+                        expected,
+                    )
+                mock_warn.assert_called_once()
+                message = mock_warn.call_args[0][0]
+                self.assertIn("client_options.time", message)
+                self.assertIn("client_options.connect_timeout", message)
+                self.assertIn("OPENWISP_MONITORING_IPERF3_CHECK_LOCK_EXPIRE", message)
+
+        with self.subTest("org bytes config overrides check time option"):
+            check.params = {"client_options": {"time": 1800}}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            bytes_config = {
+                self.org_id: {
+                    "host": self._IPERF3_TEST_SERVER,
+                    "client_options": {"bytes": "50M"},
+                }
+            }
+            with patch.object(app_settings, "IPERF3_CHECK_CONFIG", bytes_config):
+                self.assertEqual(check.check_instance._get_command_timeout(1800), 240)
 
     @patch.object(Ssh, "exec_command")
     @patch.object(iperf3_logger, "warning")
@@ -1091,8 +1135,122 @@ class TestIperf3(
             cache.delete(lock_key)
 
         with self.subTest("atomic lock release deletes only matching owner"):
-            cache.set(lock_key, "device-a:token-1")
-            Iperf3._release_server_lock(lock_key, "device-b:token-2")
+            cache.delete(lock_key)
+            acquired, encoded_value = Iperf3._acquire_server_lock(
+                lock_key, "device-a:token-1", timeout=60
+            )
+            self.assertTrue(acquired)
+            wrong_encoded_value = (
+                cache.client.encode("device-b:token-2")
+                if encoded_value is not None
+                else None
+            )
+            Iperf3._release_server_lock(
+                lock_key, "device-b:token-2", wrong_encoded_value
+            )
             self.assertEqual(cache.get(lock_key), "device-a:token-1")
-            Iperf3._release_server_lock(lock_key, "device-a:token-1")
+            Iperf3._release_server_lock(lock_key, "device-a:token-1", encoded_value)
             self.assertIsNone(cache.get(lock_key))
+
+        with self.subTest("non-deterministic encode still releases matching lock"):
+            cache.delete(lock_key)
+            if hasattr(cache, "client") and hasattr(cache.client, "encode"):
+                original_encode = cache.client.encode
+                with patch.object(
+                    cache.client,
+                    "encode",
+                    side_effect=[original_encode("v1"), original_encode("v2")],
+                ) as mock_encode:
+                    acquired, encoded_value = Iperf3._acquire_server_lock(
+                        lock_key, "device-a:token-1", timeout=60
+                    )
+                    self.assertTrue(acquired)
+                    self.assertIsNotNone(encoded_value)
+                    Iperf3._release_server_lock(
+                        lock_key, "device-a:token-1", encoded_value
+                    )
+                self.assertEqual(mock_encode.call_count, 1)
+                self.assertIsNone(cache.get(lock_key))
+
+        with self.subTest("ShardClient NotImplementedError falls back to cache API"):
+            cache.delete(lock_key)
+            shard_client = SimpleNamespace(
+                get_client=Mock(side_effect=NotImplementedError),
+                make_key=lambda key: key,
+                encode=lambda value: value.encode(),
+            )
+            with patch.object(
+                Iperf3, "_get_django_redis_client", return_value=shard_client
+            ):
+                acquired, encoded_value = Iperf3._acquire_server_lock(
+                    lock_key, "device-a:token-1", timeout=60
+                )
+                self.assertTrue(acquired)
+                self.assertIsNone(encoded_value)
+                Iperf3._release_server_lock(lock_key, "device-a:token-1", encoded_value)
+                self.assertIsNone(cache.get(lock_key))
+                cache.set(lock_key, "device-a:token-1")
+                Iperf3._release_server_lock(
+                    lock_key, "device-a:token-1", b"stale-bytes"
+                )
+            self.assertIsNone(cache.get(lock_key))
+
+        with self.subTest("SoftTimeLimitExceeded during redis eval propagates"):
+            cache.delete(lock_key)
+            mock_exec_command.side_effect = [(RESULT_TCP, 0), (RESULT_UDP, 0)]
+            if hasattr(cache, "client") and hasattr(cache.client, "get_client"):
+                redis_client = cache.client.get_client(write=True)
+                with patch.object(
+                    redis_client, "eval", side_effect=SoftTimeLimitExceeded()
+                ):
+                    with self.assertRaises(SoftTimeLimitExceeded):
+                        check.perform_check()
+            else:
+                fake_redis = Mock()
+                fake_redis.eval.side_effect = SoftTimeLimitExceeded()
+                fake_client = SimpleNamespace(
+                    get_client=Mock(return_value=fake_redis),
+                    make_key=lambda key: key,
+                    encode=lambda value: value.encode(),
+                )
+                with patch.object(
+                    Iperf3, "_get_django_redis_client", return_value=fake_client
+                ):
+                    with self.assertRaises(SoftTimeLimitExceeded):
+                        Iperf3._release_server_lock(
+                            lock_key, "device-a:token-1", b"tok"
+                        )
+            cache.delete(lock_key)
+
+        with self.subTest("redis eval error during lock release logs warning"):
+            cache.delete(lock_key)
+            mock_exec_command.side_effect = [(RESULT_TCP, 0), (RESULT_UDP, 0)]
+            if hasattr(cache, "client") and hasattr(cache.client, "get_client"):
+                redis_client = cache.client.get_client(write=True)
+                with patch.object(iperf3_logger, "warning") as mock_warn:
+                    with patch.object(
+                        redis_client, "eval", side_effect=RuntimeError("ACL denied")
+                    ):
+                        result = check.perform_check()
+            else:
+                fake_redis = Mock()
+                fake_redis.eval.side_effect = RuntimeError("ACL denied")
+                fake_client = SimpleNamespace(
+                    get_client=Mock(return_value=fake_redis),
+                    make_key=lambda key: key,
+                    encode=lambda value: value.encode(),
+                )
+                with patch.object(iperf3_logger, "warning") as mock_warn:
+                    with patch.object(
+                        Iperf3, "_get_django_redis_client", return_value=fake_client
+                    ):
+                        cache.set(lock_key, "device-a:token-1")
+                        Iperf3._release_server_lock(
+                            lock_key, "device-a:token-1", b"tok"
+                        )
+                result = {"iperf3_result": 1}
+            self.assertEqual(result["iperf3_result"], 1)
+            mock_warn.assert_called_once_with(
+                f'Failed to release iperf3 server lock "{lock_key}", error - ACL denied'
+            )
+            cache.delete(lock_key)

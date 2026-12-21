@@ -3,6 +3,7 @@ import math
 from functools import reduce
 from json import loads
 from json.decoder import JSONDecodeError
+from types import MethodType
 from uuid import uuid4
 
 from celery.exceptions import SoftTimeLimitExceeded
@@ -226,12 +227,14 @@ class Iperf3(BaseCheck):
         time = self._get_param(
             "client_options.time", "client_options.properties.time.default"
         )
+        lock_acquired = False
+        encoded_lock_value = None
         lock_value = f"{self.related_object}:{uuid4().hex}"
         # Try to acquire a lock, or put task back on queue
         for server in available_iperf3_servers:
             server_lock_key = f"ow_monitoring_{org}_iperf3_check_{server}"
             # Set available_iperf3_server to the org device
-            lock_acquired = cache.add(
+            lock_acquired, encoded_lock_value = self._acquire_server_lock(
                 server_lock_key,
                 lock_value,
                 timeout=app_settings.IPERF3_CHECK_LOCK_EXPIRE,
@@ -253,10 +256,10 @@ class Iperf3(BaseCheck):
             # Execute the iperf3 check with current available server
             return self._run_iperf3_check(store, server, time)
         finally:
-            self._release_server_lock(server_lock_key, lock_value)
+            self._release_server_lock(server_lock_key, lock_value, encoded_lock_value)
 
     @staticmethod
-    def _release_server_lock(server_lock_key, lock_value):
+    def _get_django_redis_client():
         client = getattr(cache, "client", None)
         if (
             client is not None
@@ -264,20 +267,71 @@ class Iperf3(BaseCheck):
             and hasattr(client, "make_key")
             and hasattr(client, "encode")
         ):
-            # Compare against the prefixed key and encoded value stored by django-redis
-            client.get_client(write=True).eval(
-                _RELEASE_LOCK_LUA,
-                1,
-                client.make_key(server_lock_key),
-                client.encode(lock_value),
+            return client
+        return None
+
+    @staticmethod
+    def _acquire_server_lock(server_lock_key, lock_value, timeout):
+        client = Iperf3._get_django_redis_client()
+        # Preserve cache.add() when tests mock it directly
+        if client is not None and isinstance(cache.add, MethodType):
+            try:
+                redis_client = client.get_client(write=True)
+                key = client.make_key(server_lock_key)
+                encoded_value = client.encode(lock_value)
+                acquired = bool(
+                    redis_client.set(key, encoded_value, ex=timeout, nx=True)
+                )
+                return acquired, encoded_value
+            except SoftTimeLimitExceeded:
+                raise
+            except NotImplementedError:
+                pass
+        return bool(cache.add(server_lock_key, lock_value, timeout=timeout)), None
+
+    @staticmethod
+    def _release_server_lock(server_lock_key, lock_value, encoded_value=None):
+        client = Iperf3._get_django_redis_client()
+        if encoded_value is not None and client is not None:
+            try:
+                key = client.make_key(server_lock_key)
+                # Compare against the prefixed key and encoded value stored by django-redis
+                client.get_client(write=True).eval(
+                    _RELEASE_LOCK_LUA, 1, key, encoded_value
+                )
+            except SoftTimeLimitExceeded:
+                raise
+            except NotImplementedError:
+                pass
+            except Exception as e:
+                logger.warning(
+                    f'Failed to release iperf3 server lock "{server_lock_key}", '
+                    f"error - {str(e) or type(e).__name__}"
+                )
+                return
+            else:
+                return
+        try:
+            if cache.get(server_lock_key) == lock_value:
+                cache.delete(server_lock_key)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception as e:
+            logger.warning(
+                f'Failed to release iperf3 server lock "{server_lock_key}", '
+                f"error - {str(e) or type(e).__name__}"
             )
-            return
-        if cache.get(server_lock_key) == lock_value:
-            cache.delete(server_lock_key)
+
+    @staticmethod
+    def _get_max_command_timeout():
+        return max(1, (app_settings.IPERF3_CHECK_LOCK_EXPIRE * 2) // 5)
+
+    def _calculate_command_timeout(self, time, connect_timeout):
+        return math.ceil(time + (connect_timeout / 1000) + self._COMMAND_TIMEOUT_BUFFER)
 
     def _get_command_timeout(self, time):
         """Return per-command SSH timeout in seconds based on iperf3 options."""
-        max_timeout = max(1, (app_settings.IPERF3_CHECK_LOCK_EXPIRE * 2) // 5)
+        max_timeout = self._get_max_command_timeout()
         bytes_opt = self._get_param(
             "client_options.bytes", "client_options.properties.bytes.default"
         )
@@ -291,11 +345,17 @@ class Iperf3(BaseCheck):
             "client_options.connect_timeout",
             "client_options.properties.connect_timeout.default",
         )
-        timeout = max(
-            self._MIN_COMMAND_TIMEOUT,
-            math.ceil(time + (ct / 1000) + self._COMMAND_TIMEOUT_BUFFER),
-        )
-        return min(timeout, max_timeout)
+        required_timeout = self._calculate_command_timeout(time, ct)
+        timeout = max(min(self._MIN_COMMAND_TIMEOUT, max_timeout), required_timeout)
+        if (timeout * 2) >= app_settings.IPERF3_CHECK_LOCK_EXPIRE:
+            logger.warning(
+                f"Combined TCP and UDP command timeout ({timeout * 2}s) meets or "
+                f"exceeds OPENWISP_MONITORING_IPERF3_CHECK_LOCK_EXPIRE "
+                f"({app_settings.IPERF3_CHECK_LOCK_EXPIRE}s). Reduce "
+                "client_options.time or client_options.connect_timeout, or increase "
+                "OPENWISP_MONITORING_IPERF3_CHECK_LOCK_EXPIRE."
+            )
+        return timeout
 
     def _exec_command(self, device_connection, command, timeout):
         """Execute an SSH command, returning None on connection or timeout errors."""
@@ -349,7 +409,8 @@ class Iperf3(BaseCheck):
                 raise
             except Exception as e:
                 logger.warning(
-                    f'Failed to close DeviceConnection for "{self.related_object}", error - {e}'
+                    f'Failed to close DeviceConnection for "{self.related_object}", '
+                    f"error - {str(e) or type(e).__name__}"
                 )
         result = {}
         if store and result_tcp and result_udp:

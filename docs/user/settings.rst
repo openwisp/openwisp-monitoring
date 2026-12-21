@@ -990,8 +990,10 @@ completion of the check or not.
 This setting allows you to set a cache lock expiration time for the iperf3
 check when running on multiple servers. Make sure it is always greater
 than the total iperf3 check time, i.e. greater than the TCP + UDP test
-time. By default, it is set to **600 seconds (10 mins)**. The per-command
-SSH timeout is capped at 40% of this value (minimum 1 second) so TCP and
-UDP commands leave 20% headroom for connection setup, storage, and
-cleanup; when ``bytes`` or ``blockcount`` end conditions are used in
-``client_options``, this cap is used directly as the per-command timeout.
+time. By default, it is set to **600 seconds (10 mins)**. When ``bytes``
+or ``blockcount`` end conditions are used in ``client_options``, each SSH
+command uses 40% of this value (minimum 1 second), leaving 20% headroom
+for connection setup, storage, and cleanup. For time-based checks, each
+SSH command uses ``time + connect_timeout + 15s`` buffer (with a minimum
+of up to 30 seconds), and a warning is logged if the combined TCP and UDP
+timeout meets or exceeds this value.
