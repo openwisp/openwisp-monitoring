@@ -25,6 +25,7 @@ from ...monitoring.configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
 from ...monitoring.signals import post_metric_write, pre_metric_write
 from ..api.serializers import WifiSessionSerializer
 from ..signals import device_metrics_received
+from ..tasks import handle_disabled_organization
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
 start_time = timezone.now()
@@ -161,14 +162,15 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         o = self._create_org()
         d = self._create_device(organization=o)
         data = {"type": "DeviceMonitoring", "interfaces": []}
-        with self.assertNumQueries(4):
+        # A cold cache requires both the operational check and the device data.
+        with self.assertNumQueries(5):
             r = self._post_data(d.id, d.key, data)
         self.assertEqual(r.status_code, 200)
         # Add 1 for general metric and chart
         self.assertEqual(self.metric_queryset.count(), 0)
         self.assertEqual(self.chart_queryset.count(), 0)
         data = {"type": "DeviceMonitoring"}
-        with self.assertNumQueries(2):
+        with self.assertNumQueries(3):
             r = self._post_data(d.id, d.key, data)
         self.assertEqual(r.status_code, 200)
         # Add 1 for general metric and chart
@@ -279,10 +281,11 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         # this speeds up the test by reducing requests made
         del data2["resources"]
         additional_queries = 0 if self._is_timeseries_udp_writes else 1
-        with self.assertNumQueries(21 + additional_queries):
+        # A cold device cache also needs the fresh operational-state query.
+        with self.assertNumQueries(27 + additional_queries):
             response = self._post_data(device.id, device.key, data2)
         # Ensure cache is working
-        with self.assertNumQueries(13 + additional_queries):
+        with self.assertNumQueries(19 + additional_queries):
             response = self._post_data(device.id, device.key, data2)
         self.assertEqual(response.status_code, 200)
         # Add 1 for general metric and chart
@@ -487,6 +490,43 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         self.assertEqual(self.metric_queryset.count(), 0)
         self.assertEqual(self.chart_queryset.count(), 0)
 
+    def test_404_disabled_organization_with_cached_device(self):
+        organization = self._create_org()
+        device = self._create_device(organization=organization)
+        self.assertEqual(
+            self._post_data(device.id, device.key, self._data()).status_code, 200
+        )
+        organization.is_active = False
+        with self.captureOnCommitCallbacks(execute=True):
+            organization.save()
+        with patch(
+            "openwisp_monitoring.device.api.views.write_device_metrics.delay"
+        ) as mocked_write, patch(
+            "openwisp_monitoring.device.api.views.device_metrics_received.send"
+        ) as mocked_signal:
+            response = self._post_data(device.id, device.key, self._data())
+        self.assertEqual(response.status_code, 404)
+        mocked_write.assert_not_called()
+        mocked_signal.assert_not_called()
+
+    def test_disabled_organization_read_api_allowed(self):
+        organization = self._create_org()
+        device = self._create_device(organization=organization)
+        metric = self._create_object_metric(content_object=device)
+        organization.is_active = False
+        organization.save()
+        device_list_url = reverse("monitoring:api_monitoring_device_list")
+        response = self.client.get(device_list_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["results"][0]["id"], str(device.pk))
+        metric_list_url = reverse("monitoring:api_device_metric_list", args=[device.pk])
+        response = self.client.get(metric_list_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]["name"], metric.name)
+        self.assertEqual(response.data[0]["key"], metric.key)
+
     def test_device_activate_deactivate(self):
         # "self.create_test_data" creates a device and makes
         # a POST request to DeviceMetricView ensuring that
@@ -494,7 +534,7 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         self.create_test_data(no_resources=True)
         device = self.device_model.objects.first()
         data = {"type": "DeviceMonitoring"}
-        with self.assertNumQueries(2):
+        with self.assertNumQueries(3):
             response = self._post_data(device.id, device.key, data)
 
         # Deactivating the device will invalidate the cache.
@@ -508,7 +548,7 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
 
         # Re-activating the device will allow POST requests again.
         device.activate()
-        with self.assertNumQueries(4):
+        with self.assertNumQueries(5):
             response = self._post_data(device.id, device.key, data)
         self.assertEqual(response.status_code, 200)
 
@@ -542,9 +582,9 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
     def test_get_device_metrics_200(self):
         dd = self.create_test_data()
         d = self.device_model.objects.get(pk=dd.pk)
-        with self.assertNumQueries(17):
-            r = self.client.get(self._url(d.pk, d.key))
         with self.assertNumQueries(16):
+            r = self.client.get(self._url(d.pk, d.key))
+        with self.assertNumQueries(15):
             r = self.client.get(self._url(d.pk, d.key))
         self.assertEqual(r.status_code, 200)
 
@@ -1833,6 +1873,32 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         response = self.client.get(url, {"is_healthy": "false"})
         self.assertEqual(response.status_code, 403)
 
+    def test_metrics_post_after_organization_reenabled(self):
+        organization = self._create_org()
+        device = self._create_device(organization=organization)
+        # Simulate Monitoring cleanup running before Controller deactivates the device.
+        organization.__class__.objects.filter(pk=organization.pk).update(
+            is_active=False
+        )
+        handle_disabled_organization(str(organization.pk))
+
+        response = self._post_data(device.pk, device.key, self._data())
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            DeviceData.get_devicedata(str(device.pk)).organization.is_active, False
+        )
+
+        organization.refresh_from_db()
+        organization.is_active = True
+        with self.captureOnCommitCallbacks(execute=True):
+            organization.save(update_fields=["is_active"])
+
+        response = self._post_data(device.pk, device.key, self._data())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            DeviceData.get_devicedata(str(device.pk)).organization.is_active, True
+        )
+
 
 class TestGeoApi(TestGeoMixin, AuthenticationMixin, DeviceMonitoringTestCase):
     location_model = Location
@@ -2172,6 +2238,20 @@ class TestWifiSessionApi(
         serializer_dict = self._serialize_wifi_session(ws, list_single=True)
         self.assertEqual(len(response.data["results"]), 1)
         self.assertEqual(response.data["results"][0], serializer_dict)
+
+    def test_wifi_session_read_allowed_disabled_organization(self):
+        org = self._create_org(is_active=False)
+        device = self._create_device(organization=org)
+        wifi_session = self._create_wifi_session(device=device)
+        self._login_admin()
+        list_response = self.client.get(reverse("monitoring:api_wifi_session_list"))
+        self.assertEqual(list_response.status_code, 200)
+        self.assertEqual(list_response.data["count"], 1)
+        self.assertEqual(list_response.data["results"][0]["id"], str(wifi_session.id))
+        detail_response = self.client.get(
+            reverse("monitoring:api_wifi_session_detail", args=[wifi_session.id])
+        )
+        self.assertEqual(detail_response.status_code, 200)
 
     def test_wifi_session_list_unauthorized(self):
         device = self._create_device()

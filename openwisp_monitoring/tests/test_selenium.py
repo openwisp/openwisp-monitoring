@@ -183,6 +183,51 @@ class TestDeviceConnectionInlineAdmin(
         )
         self.assertEqual(Chart.objects.filter(id__in=device_chart_ids).count(), 3)
 
+    def test_delete_blocked_metric_chart_and_alert_settings(self):
+        device = self._create_device(organization=self._create_org())
+        metric = self._create_object_metric(content_object=device)
+        chart = self._create_chart(metric=metric, test_data=False)
+        alert = self._create_alert_settings(metric=metric)
+        device.deactivate()
+        metric_url = reverse(
+            f"admin:{Metric._meta.app_label}_{Metric._meta.model_name}_change",
+            args=[metric.pk],
+        )
+        delete_url_name = (
+            f"admin:{Metric._meta.app_label}_{Metric._meta.model_name}_delete_related"
+        )
+        chart_url = reverse(
+            delete_url_name,
+            args=[
+                metric.content_type_id,
+                metric.object_id,
+                metric.pk,
+                "chart",
+                chart.pk,
+            ],
+        )
+        alert_url = reverse(
+            delete_url_name,
+            args=[
+                metric.content_type_id,
+                metric.object_id,
+                metric.pk,
+                "alertsettings",
+                alert.pk,
+            ],
+        )
+        self.login()
+        self.open(metric_url)
+        self.find_element(By.CSS_SELECTOR, f'a[href="{chart_url}"]').click()
+        self.find_element(By.CSS_SELECTOR, '#content form input[type="submit"]').click()
+        self.wait_until(EC.url_to_be(f"{self.live_server_url}{metric_url}"))
+        self.assertEqual(Chart.objects.filter(pk=chart.pk).exists(), False)
+        self.assertEqual(AlertSettings.objects.filter(pk=alert.pk).exists(), True)
+        self.find_element(By.CSS_SELECTOR, f'a[href="{alert_url}"]').click()
+        self.find_element(By.CSS_SELECTOR, '#content form input[type="submit"]').click()
+        self.wait_until(EC.url_to_be(f"{self.live_server_url}{metric_url}"))
+        self.assertEqual(AlertSettings.objects.filter(pk=alert.pk).exists(), False)
+
 
 @tag("selenium_tests")
 class TestDashboardCharts(

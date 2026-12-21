@@ -1,0 +1,18 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+{% block content %}
+{% if protected %}
+  <p>{% translate "This object cannot be deleted because related objects are protected." %}</p>
+  <ul>{{ protected|unordered_list }}</ul>
+{% elif perms_needed %}
+  <p>{% translate "You do not have permission to delete all related objects." %}</p>
+{% else %}
+  <p>{% blocktranslate with name=object %}Are you sure you want to delete {{ name }}?{% endblocktranslate %}</p>
+  <ul>{{ deleted_objects|unordered_list }}</ul>
+  <form method="post">
+    {% csrf_token %}
+    <input type="submit" value="{% translate 'Yes, delete' %}">
+  </form>
+{% endif %}
+<p><a href="{{ cancel_url }}">{% translate "Cancel" %}</a></p>
+{% endblock %}
