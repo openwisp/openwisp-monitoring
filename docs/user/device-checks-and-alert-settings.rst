@@ -99,6 +99,8 @@ The **Checks** section defines the checks applied to devices in the group:
   Non-empty device-level ``params`` override the group-level parameters.
 - Checks not present in the group configuration are disabled on devices in
   the group.
+- If a group has more than one check of the same type, the check with the
+  lowest ID controls activation and inherited parameters.
 - Group checks cannot be deleted from the administration page; disable
   them instead. Adding an existing device to an empty group leaves its
   checks unchanged unless it is leaving a group with configured checks.

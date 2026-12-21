@@ -21,7 +21,7 @@ class CheckConfig(AppConfig):
             handle_device_group_changed,
             handle_group_check_deleted,
             handle_group_check_saved,
-            invalidate_group_check_cache_before_save,
+            remember_group_check_type,
             reset_group_device_checks,
         )
 
@@ -45,7 +45,7 @@ class CheckConfig(AppConfig):
             dispatch_uid="monitoring_group_check_deleted",
         )
         pre_save.connect(
-            invalidate_group_check_cache_before_save,
+            remember_group_check_type,
             sender=Check,
             dispatch_uid="monitoring_group_check_cache_pre_save",
         )

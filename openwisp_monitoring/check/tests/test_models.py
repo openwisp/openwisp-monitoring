@@ -1,9 +1,10 @@
 from datetime import date, timedelta
 from unittest.mock import patch
+from uuid import UUID
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
-from django.db import connection
+from django.db import connection, transaction
 from django.test import TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils.timezone import now
@@ -540,6 +541,67 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
         self.assertFalse(device_checks[self._PING].is_active)
         self.assertTrue(device_checks[self._CONFIG_APPLIED].is_active)
 
+    def test_device_group_check_cache_follows_commit_and_rollback(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping",
+            check_type=self._PING,
+            content_object=group,
+            params={"count": 2},
+        )
+        device = self._create_device(organization=org, group=group)
+        device_ping = Check.objects.get(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        self.assertEqual(device_ping.effective_params, {"count": 2})
+        with transaction.atomic():
+            group_ping.params = {"count": 3}
+            group_ping.save()
+            self.assertEqual(device_ping.effective_params, {"count": 3})
+            transaction.set_rollback(True)
+        self.assertEqual(device_ping.effective_params, {"count": 2})
+        with transaction.atomic():
+            group_ping.params = {"count": 4}
+            group_ping.save()
+            self.assertEqual(device_ping.effective_params, {"count": 4})
+        self.assertEqual(device_ping.effective_params, {"count": 4})
+
+    def test_duplicate_group_checks_sync_using_the_effective_check(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        primary = Check.objects.create(
+            id=UUID(int=1),
+            name="Ping",
+            check_type=self._PING,
+            content_object=group,
+            is_active=False,
+            params={"count": 2},
+        )
+        Check.objects.create(
+            id=UUID(int=2),
+            name="Secondary Ping",
+            check_type=self._PING,
+            content_object=group,
+            params={"count": 3},
+        )
+        device = self._create_device(organization=org, group=group)
+        device_ping = Check.objects.get(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        self.assertFalse(device_ping.is_active)
+        self.assertFalse(device_ping.effective_is_active)
+        self.assertEqual(device_ping.effective_params, {"count": 2})
+        primary.delete()
+        device_ping.refresh_from_db()
+        self.assertTrue(device_ping.is_active)
+        self.assertTrue(device_ping.effective_is_active)
+        self.assertEqual(device_ping.effective_params, {"count": 3})
+
     def test_group_check_not_executed_and_removed_with_group(self):
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)
@@ -759,6 +821,32 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
             "Deleting a group must restore the automatic check set",
         )
         self.assertTrue(all(device_checks.values_list("is_active", flat=True)))
+
+    def test_group_deletion_restores_auto_checks_when_names_collide(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        config_name = str(dict(app_settings.CHECK_CHOICES)[self._CONFIG_APPLIED])
+        Check.objects.create(
+            name=config_name, check_type=self._PING, content_object=group
+        )
+        device = self._create_device(organization=org, group=group)
+        checks = Check.objects.filter(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+        )
+        Check.objects.create(
+            name=f"{config_name} (ConfigApplied)",
+            check_type=self._PING,
+            content_object=device,
+        )
+        group.delete()
+        device.refresh_from_db()
+        self.assertIsNone(device.group_id)
+        self.assertEqual(
+            checks.get(check_type=self._CONFIG_APPLIED).name,
+            f"{config_name} (ConfigApplied 2)",
+        )
+        self.assertEqual(checks.filter(check_type=self._PING).count(), 2)
 
     def test_empty_group_deletion_does_not_reset_device_checks(self):
         org = self._create_org()
