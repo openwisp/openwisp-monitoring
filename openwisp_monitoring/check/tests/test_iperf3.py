@@ -1,3 +1,4 @@
+import socket
 from json import loads
 from unittest.mock import call, patch
 
@@ -289,7 +290,7 @@ class TestIperf3(
                     "iperf3 -c iperf3.openwisptestserver.com -p 9201 -k 1M --connect-timeout 2000 "
                     "-b 10M -l 512K -w 0 -P 1 --bidir -J"
                 ),
-                timeout=300,
+                timeout=240,
                 raise_unexpected_exit=False,
             ),
             call(
@@ -297,7 +298,7 @@ class TestIperf3(
                     "iperf3 -c iperf3.openwisptestserver.com -p 9201 -k 1M --connect-timeout 2000 "
                     "-b 50M -l 256K -w 0 -P 1 --bidir -u -J"
                 ),
-                timeout=300,
+                timeout=240,
                 raise_unexpected_exit=False,
             ),
         ]
@@ -858,24 +859,43 @@ class TestIperf3(
             check = Check.objects.get(pk=check.pk)
             self.assertEqual(check.check_instance._get_command_timeout(10), 36)
 
-        with self.subTest("bytes option uses half of lock expire instead of 30s"):
+        with self.subTest("bytes option uses 40% of lock expire with headroom"):
             check.params = {"client_options": {"bytes": "50M"}}
             check.save()
             check = Check.objects.get(pk=check.pk)
-            self.assertEqual(check.check_instance._get_command_timeout(10), 300)
+            self.assertEqual(check.check_instance._get_command_timeout(10), 240)
 
-        with self.subTest("blockcount option uses half of lock expire instead of 30s"):
+        with self.subTest("blockcount option uses 40% of lock expire with headroom"):
             check.params = {"client_options": {"blockcount": "100K"}}
             check.save()
             check = Check.objects.get(pk=check.pk)
-            self.assertEqual(check.check_instance._get_command_timeout(10), 300)
+            self.assertEqual(check.check_instance._get_command_timeout(10), 240)
 
-        with self.subTest("custom lock expire scales bytes timeout"):
+        with self.subTest("bytes and blockcount ignore large time option"):
+            for client_options in (
+                {"bytes": "50M", "time": 1800},
+                {"blockcount": "100K", "time": 1800},
+            ):
+                check.params = {"client_options": client_options}
+                check.save()
+                check = Check.objects.get(pk=check.pk)
+                self.assertEqual(check.check_instance._get_command_timeout(1800), 240)
+
+        with self.subTest("custom lock expire scales timeout with headroom"):
             check.params = {"client_options": {"bytes": "50M"}}
             check.save()
             check = Check.objects.get(pk=check.pk)
             with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 120):
-                self.assertEqual(check.check_instance._get_command_timeout(10), 60)
+                self.assertEqual(check.check_instance._get_command_timeout(10), 48)
+            with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 30):
+                self.assertEqual(check.check_instance._get_command_timeout(10), 12)
+            with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 1):
+                self.assertEqual(check.check_instance._get_command_timeout(10), 1)
+            check.params = {}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 30):
+                self.assertEqual(check.check_instance._get_command_timeout(10), 12)
 
     @patch.object(Ssh, "exec_command")
     @patch.object(iperf3_logger, "warning")
@@ -936,6 +956,7 @@ class TestIperf3(
 
         for error in (
             TimeoutError("timed out"),
+            socket.timeout(),
             EOFError("EOF"),
             RuntimeError("Channel closed."),
         ):
@@ -952,11 +973,12 @@ class TestIperf3(
                 self.assertEqual(mock_exec_command.call_count, 1)
                 self.assertEqual(mock_disconnect.call_count, 1)
                 self.assertIsNone(cache.get(lock_key))
+                expected_error = str(error) or type(error).__name__
                 mock_warn.assert_called_once_with(
-                    f'Iperf3 check failed for "{self.device}", error - {error}'
+                    f'Iperf3 check failed for "{self.device}", error - {expected_error}'
                 )
-                mock_warn.reset_mock()
-                mock_exec_command.reset_mock()
+            mock_warn.reset_mock()
+            mock_exec_command.reset_mock()
 
         with self.subTest("exit code 127 disconnects and releases lock"):
             mock_exec_command.side_effect = [("ash: iperf3: not found", 127)]
@@ -990,6 +1012,7 @@ class TestIperf3(
             self.assertIsNone(result)
             self.assertEqual(mock_disconnect.call_count, 1)
             self.assertIsNone(cache.get(lock_key))
+            self.assertEqual(mock_warn.call_count, 2)
             mock_warn.assert_has_calls(
                 [
                     call(f'Iperf3 check failed for "{self.device}", error - timed out'),
@@ -1020,6 +1043,7 @@ class TestIperf3(
             ) as mock_disconnect:
                 with self.assertRaises(SoftTimeLimitExceeded):
                     check.perform_check(store=True)
+            self.assertEqual(mock_exec_command.call_count, 1)
             self.assertEqual(mock_disconnect.call_count, 1)
             self.assertIsNone(cache.get(lock_key))
         mock_exec_command.reset_mock(side_effect=True)
@@ -1065,4 +1089,10 @@ class TestIperf3(
             self.assertEqual(result["iperf3_result"], 1)
             self.assertEqual(cache.get(lock_key), "other-device:token")
             cache.delete(lock_key)
-        mock_exec_command.reset_mock(side_effect=True)
+
+        with self.subTest("atomic lock release deletes only matching owner"):
+            cache.set(lock_key, "device-a:token-1")
+            Iperf3._release_server_lock(lock_key, "device-b:token-2")
+            self.assertEqual(cache.get(lock_key), "device-a:token-1")
+            Iperf3._release_server_lock(lock_key, "device-a:token-1")
+            self.assertIsNone(cache.get(lock_key))

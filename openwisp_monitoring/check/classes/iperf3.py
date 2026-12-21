@@ -18,6 +18,12 @@ from .. import settings as app_settings
 from .base import BaseCheck
 
 logger = logging.getLogger(__name__)
+_RELEASE_LOCK_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+end
+return 0
+"""
 
 Chart = load_model("monitoring", "Chart")
 Metric = load_model("monitoring", "Metric")
@@ -247,20 +253,31 @@ class Iperf3(BaseCheck):
             # Execute the iperf3 check with current available server
             return self._run_iperf3_check(store, server, time)
         finally:
-            # Release the lock only if this check still owns it
-            if cache.get(server_lock_key) == lock_value:
-                cache.delete(server_lock_key)
+            self._release_server_lock(server_lock_key, lock_value)
+
+    @staticmethod
+    def _release_server_lock(server_lock_key, lock_value):
+        client = getattr(cache, "client", None)
+        if (
+            client is not None
+            and hasattr(client, "get_client")
+            and hasattr(client, "make_key")
+            and hasattr(client, "encode")
+        ):
+            # Compare against the prefixed key and encoded value stored by django-redis
+            client.get_client(write=True).eval(
+                _RELEASE_LOCK_LUA,
+                1,
+                client.make_key(server_lock_key),
+                client.encode(lock_value),
+            )
+            return
+        if cache.get(server_lock_key) == lock_value:
+            cache.delete(server_lock_key)
 
     def _get_command_timeout(self, time):
         """Return per-command SSH timeout in seconds based on iperf3 options."""
-        ct = self._get_param(
-            "client_options.connect_timeout",
-            "client_options.properties.connect_timeout.default",
-        )
-        timeout = max(
-            self._MIN_COMMAND_TIMEOUT,
-            math.ceil(time + (ct / 1000) + self._COMMAND_TIMEOUT_BUFFER),
-        )
+        max_timeout = max(1, (app_settings.IPERF3_CHECK_LOCK_EXPIRE * 2) // 5)
         bytes_opt = self._get_param(
             "client_options.bytes", "client_options.properties.bytes.default"
         )
@@ -269,8 +286,16 @@ class Iperf3(BaseCheck):
             "client_options.properties.blockcount.default",
         )
         if bytes_opt or blockcount:
-            timeout = max(timeout, app_settings.IPERF3_CHECK_LOCK_EXPIRE // 2)
-        return timeout
+            return max_timeout
+        ct = self._get_param(
+            "client_options.connect_timeout",
+            "client_options.properties.connect_timeout.default",
+        )
+        timeout = max(
+            self._MIN_COMMAND_TIMEOUT,
+            math.ceil(time + (ct / 1000) + self._COMMAND_TIMEOUT_BUFFER),
+        )
+        return min(timeout, max_timeout)
 
     def _exec_command(self, device_connection, command, timeout):
         """Execute an SSH command, returning None on connection or timeout errors."""
@@ -282,7 +307,7 @@ class Iperf3(BaseCheck):
             raise
         except Exception as e:
             logger.warning(
-                f'Iperf3 check failed for "{self.related_object}", error - {e}'
+                f'Iperf3 check failed for "{self.related_object}", error - {str(e) or type(e).__name__}'
             )
             return None
 
