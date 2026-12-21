@@ -661,6 +661,28 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
         run_checks([self._PING])
         timed_check.assert_called_once_with(store=True)
 
+    @patch(
+        "openwisp_monitoring.check.classes.ConfigApplied.timed_check", return_value=None
+    )
+    def test_run_checks_skips_check_omitted_by_group(self, timed_check):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        device = self._create_device(organization=org, group=group)
+        Check.objects.create(
+            name="Configuration Applied",
+            check_type=self._CONFIG_APPLIED,
+            content_object=device,
+        )
+        run_checks([self._CONFIG_APPLIED])
+        timed_check.assert_not_called()
+
+        group_ping.delete()
+        run_checks([self._CONFIG_APPLIED])
+        timed_check.assert_called_once_with(store=True)
+
     def test_group_sync_updates_all_device_checks_of_the_same_type(self):
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)

@@ -100,11 +100,12 @@ def get_effective_is_active(check):
     if is_group_check(check):
         return check.is_active
     device = get_device_for_check(check)
-    if device is not None:
-        group_check = get_group_check_for_device(device, check.check_type)
-        if group_check is not None and not group_check.is_active:
-            return False
-    return check.is_active
+    if device is None or not device.group_id:
+        return check.is_active
+    group_check = get_group_check_for_device(device, check.check_type)
+    if group_check is None:
+        return not _group_checks(device.group_id).exists()
+    return group_check.is_active
 
 
 def get_default_is_active(check_type):
