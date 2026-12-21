@@ -1,5 +1,6 @@
 from copy import deepcopy
 from html.parser import HTMLParser
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
@@ -7,6 +8,7 @@ from django.contrib.contenttypes.forms import generic_inlineformset_factory
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import connection
+from django.forms import modelform_factory
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils.timezone import datetime, now, timedelta
@@ -14,11 +16,15 @@ from freezegun import freeze_time
 from swapper import get_model_name, load_model
 
 from openwisp_controller.config.tests.test_admin import TestImportExportMixin
-from openwisp_controller.config.tests.utils import CreateDeviceGroupMixin
+from openwisp_controller.config.tests.utils import (
+    CreateDeviceGroupMixin,
+    CreateDeviceMixin,
+)
 from openwisp_controller.geo.tests.utils import TestGeoMixin
 from openwisp_users.tests.utils import TestMultitenantAdminMixin
 
 from ...check.settings import CHECK_CLASSES
+from ...monitoring.admin import AlertSettingsForm
 from ..admin import CheckInline, CheckInlineFormSet
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
@@ -117,99 +123,20 @@ def _admin_post_data(response):
     return parser.data
 
 
-class TestAdmin(
-    TestWifiClientSessionMixin, TestImportExportMixin, DeviceMonitoringTestCase
-):
-    """Test the additions of openwisp-monitoring to DeviceAdmin"""
-
-    # Since TestImportExportMixin expects app_label for config app
-    app_label = Device._meta.app_label
-    config_app_label = Device._meta.app_label
-
-    resources_fields = TestImportExportMixin.resource_fields
-    resources_fields.append("monitoring_status")
-    _device_params = {
-        "group": "",
-        "management_ip": "",
-        "model": "",
-        "os": "",
-        "system": "",
-        "notes": "",
-        "config-TOTAL_FORMS": "0",
-        "config-INITIAL_FORMS": "0",
-        "config-MIN_NUM_FORMS": "0",
-        "config-MAX_NUM_FORMS": "1",
-        # devicelocation
-        "devicelocation-TOTAL_FORMS": "0",
-        "devicelocation-INITIAL_FORMS": "0",
-        "devicelocation-MIN_NUM_FORMS": "0",
-        "devicelocation-MAX_NUM_FORMS": "1",
-        # deviceconnection
-        "deviceconnection_set-TOTAL_FORMS": "0",
-        "deviceconnection_set-INITIAL_FORMS": "0",
-        "deviceconnection_set-MIN_NUM_FORMS": "0",
-        "deviceconnection_set-MAX_NUM_FORMS": "1000",
-        # command
-        "command_set-TOTAL_FORMS": "0",
-        "command_set-INITIAL_FORMS": "0",
-        "command_set-MIN_NUM_FORMS": "0",
-        "command_set-MAX_NUM_FORMS": "1000",
-        # check
-        f"{check_model_name}-content_type-object_id-TOTAL_FORMS": "0",
-        f"{check_model_name}-content_type-object_id-INITIAL_FORMS": "0",
-        f"{check_model_name}-content_type-object_id-MIN_NUM_FORMS": "0",
-        f"{check_model_name}-content_type-object_id-MAX_NUM_FORMS": "1000",
-    }
+class TestDeviceGroupAdmin(CreateDeviceMixin, TestCase):
+    _PING = CHECK_CLASSES[0][0]
 
     def setUp(self):
-        self._login_admin()
+        self.client.force_login(self._create_admin())
+        self.enterContext(
+            patch(
+                "openwisp_monitoring.db.timeseries_db.get_list_query", return_value=[]
+            )
+        )
+        self.enterContext(patch("openwisp_monitoring.db.timeseries_db.delete_series"))
 
     def tearDown(self):
         cache.clear()
-
-    def _login_admin(self):
-        u = User.objects.create_superuser("admin", "admin", "test@test.com")
-        self.client.force_login(u)
-
-    def _get_inline_admin_heading(self, heading):
-        """
-        Returns the HTML heading of an inline, except for "Alert Settings"
-        which is handled differently by django-nested-admin==4.1.0.
-        """
-        if heading in ["Alert Settings"]:
-            return f"<h2>{heading}</h2>"
-        heading_map = {
-            "Checks": f"{Check._meta.app_label}-check-content_type-object_id-heading",
-            "WiFi Sessions": "wifisession_set-heading",
-            "Configuration": "config-heading",
-            "Map": "devicelocation-heading",
-            "Credentials": "deviceconnection_set-heading",
-        }
-        return f'<h2 id="{heading_map[heading]}" class="inline-heading">\n\n{heading}\n\n</h2>'
-
-    def test_device_admin(self):
-        dd = self.create_test_data()
-        check = Check.objects.create(
-            name="Ping check",
-            check_type=CHECK_CLASSES[0][0],
-            content_object=dd,
-            params={},
-        )
-        url = reverse(f"admin:{self.config_app_label}_device_change", args=[dd.pk])
-        response = self.client.get(url)
-        self.assertContains(response, "<h2>Status</h2>")
-        self.assertContains(response, "<h2>Charts</h2>")
-        self.assertContains(
-            response, self._get_inline_admin_heading("Checks"), html=True
-        )
-        self.assertContains(response, "Storage")
-        self.assertContains(response, "CPU")
-        self.assertContains(response, "RAM status")
-        self.assertContains(response, "AlertSettings")
-        self.assertContains(response, "Is healthy")
-        self.assertContains(response, "http://testserver/api")
-        self.assertContains(response, check.name)
-        self.assertContains(response, check.params)
 
     def test_device_group_monitoring_inlines(self):
         org = self._create_org()
@@ -519,6 +446,121 @@ class TestAdmin(
         self.assertFalse(device_alert.is_active)
         self.assertFalse(device_alert.is_active_overridden)
         self.assertTrue(device_alert.effective_is_active)
+
+        form = modelform_factory(
+            AlertSettings,
+            form=AlertSettingsForm,
+            fields=("is_active", "custom_tolerance"),
+        )
+        self.assertTrue(form(instance=device_alert)["is_active"].value())
+        inherit = form(
+            {"is_active": "on", "custom_tolerance": 7}, instance=device_alert
+        )
+        self.assertTrue(inherit.is_valid(), inherit.errors)
+        device_alert = inherit.save()
+        self.assertFalse(device_alert.is_active)
+        self.assertFalse(device_alert.is_active_overridden)
+        disable = form({"custom_tolerance": 7}, instance=device_alert)
+        self.assertTrue(disable.is_valid(), disable.errors)
+        disable.save()
+        device_alert.refresh_from_db()
+        self.assertTrue(device_alert.is_active_overridden)
+        self.assertFalse(device_alert.effective_is_active)
+
+
+class TestAdmin(
+    TestWifiClientSessionMixin, TestImportExportMixin, DeviceMonitoringTestCase
+):
+    """Test the additions of openwisp-monitoring to DeviceAdmin"""
+
+    # Since TestImportExportMixin expects app_label for config app
+    app_label = Device._meta.app_label
+    config_app_label = Device._meta.app_label
+
+    resources_fields = TestImportExportMixin.resource_fields
+    resources_fields.append("monitoring_status")
+    _device_params = {
+        "group": "",
+        "management_ip": "",
+        "model": "",
+        "os": "",
+        "system": "",
+        "notes": "",
+        "config-TOTAL_FORMS": "0",
+        "config-INITIAL_FORMS": "0",
+        "config-MIN_NUM_FORMS": "0",
+        "config-MAX_NUM_FORMS": "1",
+        # devicelocation
+        "devicelocation-TOTAL_FORMS": "0",
+        "devicelocation-INITIAL_FORMS": "0",
+        "devicelocation-MIN_NUM_FORMS": "0",
+        "devicelocation-MAX_NUM_FORMS": "1",
+        # deviceconnection
+        "deviceconnection_set-TOTAL_FORMS": "0",
+        "deviceconnection_set-INITIAL_FORMS": "0",
+        "deviceconnection_set-MIN_NUM_FORMS": "0",
+        "deviceconnection_set-MAX_NUM_FORMS": "1000",
+        # command
+        "command_set-TOTAL_FORMS": "0",
+        "command_set-INITIAL_FORMS": "0",
+        "command_set-MIN_NUM_FORMS": "0",
+        "command_set-MAX_NUM_FORMS": "1000",
+        # check
+        f"{check_model_name}-content_type-object_id-TOTAL_FORMS": "0",
+        f"{check_model_name}-content_type-object_id-INITIAL_FORMS": "0",
+        f"{check_model_name}-content_type-object_id-MIN_NUM_FORMS": "0",
+        f"{check_model_name}-content_type-object_id-MAX_NUM_FORMS": "1000",
+    }
+
+    def setUp(self):
+        self._login_admin()
+
+    def tearDown(self):
+        cache.clear()
+
+    def _login_admin(self):
+        u = User.objects.create_superuser("admin", "admin", "test@test.com")
+        self.client.force_login(u)
+
+    def _get_inline_admin_heading(self, heading):
+        """
+        Returns the HTML heading of an inline, except for "Alert Settings"
+        which is handled differently by django-nested-admin==4.1.0.
+        """
+        if heading in ["Alert Settings"]:
+            return f"<h2>{heading}</h2>"
+        heading_map = {
+            "Checks": f"{Check._meta.app_label}-check-content_type-object_id-heading",
+            "WiFi Sessions": "wifisession_set-heading",
+            "Configuration": "config-heading",
+            "Map": "devicelocation-heading",
+            "Credentials": "deviceconnection_set-heading",
+        }
+        return f'<h2 id="{heading_map[heading]}" class="inline-heading">\n\n{heading}\n\n</h2>'
+
+    def test_device_admin(self):
+        dd = self.create_test_data()
+        check = Check.objects.create(
+            name="Ping check",
+            check_type=CHECK_CLASSES[0][0],
+            content_object=dd,
+            params={},
+        )
+        url = reverse(f"admin:{self.config_app_label}_device_change", args=[dd.pk])
+        response = self.client.get(url)
+        self.assertContains(response, "<h2>Status</h2>")
+        self.assertContains(response, "<h2>Charts</h2>")
+        self.assertContains(
+            response, self._get_inline_admin_heading("Checks"), html=True
+        )
+        self.assertContains(response, "Storage")
+        self.assertContains(response, "CPU")
+        self.assertContains(response, "RAM status")
+        self.assertContains(response, "AlertSettings")
+        self.assertContains(response, "Is healthy")
+        self.assertContains(response, "http://testserver/api")
+        self.assertContains(response, check.name)
+        self.assertContains(response, check.params)
 
     def test_dashboard_map_on_index(self):
         url = reverse("admin:index")

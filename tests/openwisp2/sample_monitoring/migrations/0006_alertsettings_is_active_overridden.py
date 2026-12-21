@@ -1,5 +1,7 @@
 from django.db import migrations, models
 
+from openwisp_monitoring.monitoring.migrations import preserve_disabled_iperf3_alerts
+
 
 class Migration(migrations.Migration):
     dependencies = [
@@ -11,5 +13,8 @@ class Migration(migrations.Migration):
             model_name="alertsettings",
             name="is_active_overridden",
             field=models.BooleanField(default=False, editable=False),
+        ),
+        migrations.RunPython(
+            preserve_disabled_iperf3_alerts, reverse_code=migrations.RunPython.noop
         ),
     ]

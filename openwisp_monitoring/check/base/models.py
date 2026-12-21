@@ -110,7 +110,7 @@ class AbstractCheck(TimeStampedEditableModel):
 
     def perform_check(self, store=True):
         """Initializes check instance and calls the check method."""
-        if is_group_check(self):
+        if is_group_check(self) or not self.effective_is_active:
             return
         if (
             hasattr(self.content_object, "is_deactivated")

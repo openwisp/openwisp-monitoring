@@ -30,6 +30,7 @@ from openwisp_controller.geo.admin import DeviceLocationInline
 from openwisp_users.multitenancy import MultitenantAdminMixin
 from openwisp_utils.admin import ReadOnlyAdmin
 
+from ..monitoring.admin import AlertSettingsForm as BaseAlertSettingsForm
 from ..monitoring.admin import MetricAdmin
 from ..settings import MONITORING_API_BASEURL, MONITORING_API_URLCONF
 from . import settings as app_settings
@@ -189,27 +190,7 @@ class DeviceGroupCheckInline(InlinePermissionMixin, GenericStackedInline):
         return False
 
 
-class AlertSettingsForm(ModelForm):
-    def __init__(self, *args, **kwargs):
-        instance = kwargs.get("instance")
-        self._original_is_active = None
-        self._original_is_active_overridden = None
-        if instance:
-            self._original_is_active = instance.is_active
-            self._original_is_active_overridden = instance.is_active_overridden
-            kwargs["initial"] = {
-                "custom_tolerance": instance.tolerance,
-                "custom_operator": instance.operator,
-                "custom_threshold": instance.threshold,
-            }
-            if (
-                instance.metric_id
-                and not instance._default_is_active
-                and not instance.is_active
-            ):
-                kwargs["initial"]["is_active"] = instance.effective_is_active
-        super().__init__(*args, **kwargs)
-
+class AlertSettingsForm(BaseAlertSettingsForm):
     def _post_clean(self):
         self.instance._delete_instance = False
         group_alert_settings = (
@@ -237,16 +218,7 @@ class AlertSettingsForm(ModelForm):
         if self.instance._delete_instance:
             self.instance.delete()
             return self.instance
-        instance = super().save(commit=False)
-        if "is_active" in self.changed_data:
-            instance.is_active_overridden = True
-        elif self._original_is_active is not None:
-            instance.is_active = self._original_is_active
-            instance.is_active_overridden = self._original_is_active_overridden
-        if commit:
-            instance.save()
-            self.save_m2m()
-        return instance
+        return super().save(commit=commit)
 
 
 class DeviceGroupAlertSettingsForm(ModelForm):

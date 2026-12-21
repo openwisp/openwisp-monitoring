@@ -100,11 +100,12 @@ The **Checks** section defines the checks applied to devices in the group:
 - Checks not present in the group configuration are disabled on devices in
   the group.
 - Group checks cannot be deleted from the administration page; disable
-  them instead. If a group has no checks configured (for example, a newly
-  created group or a group whose checks have been removed
-  programmatically), the automatic check creation settings apply: existing
-  device checks are reset to their automatic defaults and any missing
-  automatic checks are created.
+  them instead. Adding an existing device to an empty group leaves its
+  checks unchanged unless it is leaving a group with configured checks.
+  When devices leave a group with configured checks for no group or an
+  empty group, or the group's last check is removed programmatically,
+  device checks return to their automatic defaults and missing automatic
+  checks are created.
 
 The **Alert Settings** section allows configuring ``is_active``,
 ``operator``, ``threshold`` and ``tolerance`` for each metric at the group
@@ -117,9 +118,11 @@ devices belonging to a group that configures alert settings for a metric,
 alerts are enabled only when both the device and group ``is_active``
 settings are enabled. Group Iperf3 alert settings are created inactive by
 default, matching device Iperf3 settings; enabling the group setting
-activates default-off Iperf3 device rows unless the device setting was
-explicitly disabled. Disabling the group setting always disables alerts
-for the metric.
+activates new default-off Iperf3 device rows unless the device setting was
+explicitly disabled. Iperf3 alerts that were inactive before the upgrade
+stay disabled because older releases did not record whether the setting
+was explicitly turned off. Disabling the group setting always disables
+alerts for the metric.
 
 How is Historical Data Handled?
 -------------------------------

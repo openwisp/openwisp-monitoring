@@ -4,6 +4,15 @@ from django.contrib.auth.models import Permission
 from openwisp_controller.migrations import create_default_permissions, get_swapped_model
 
 
+def preserve_disabled_iperf3_alerts(apps, schema_editor):
+    label = swapper.get_model_name("monitoring", "AlertSettings")
+    AlertSettings = apps.get_model(label)
+    # Legacy rows do not distinguish default-off alerts from explicit disables.
+    AlertSettings.objects.using(schema_editor.connection.alias).filter(
+        metric__configuration="iperf3", is_active=False
+    ).update(is_active_overridden=True)
+
+
 def assign_permissions_to_groups(apps, schema_editor):
     create_default_permissions(apps, schema_editor)
     operators_read_only_admins_manage = [

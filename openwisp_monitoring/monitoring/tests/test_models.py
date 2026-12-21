@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -6,6 +7,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection
+from django.db.migrations.loader import MigrationLoader
 from django.test import TestCase, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -16,6 +18,7 @@ from openwisp_utils.tests import catch_signal
 
 from .. import settings as app_settings
 from ..exceptions import InvalidChartConfigException, InvalidMetricConfigException
+from ..migrations import preserve_disabled_iperf3_alerts
 from ..signals import post_metric_write, pre_metric_write, threshold_crossed
 from . import TestMonitoringMixin
 
@@ -647,9 +650,8 @@ class TestModels(TestMonitoringMixin, TestCase):
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)
         group_ct = ContentType.objects.get_for_model(DeviceGroup)
-        group_metrics = Metric.objects.filter(
-            content_type=group_ct, object_id=str(group.pk)
-        )
+        group_id = str(group.pk)
+        group_metrics = Metric.objects.filter(content_type=group_ct, object_id=group_id)
         self.assertTrue(group_metrics.exists())
         for configuration in [
             "ping",
@@ -663,10 +665,37 @@ class TestModels(TestMonitoringMixin, TestCase):
             self.assertIsNotNone(metric, f"Missing group metric {configuration}")
             self.assertTrue(AlertSettings.objects.filter(metric=metric).exists())
         group.delete()
-        self.assertFalse(
-            Metric.objects.filter(
-                content_type=group_ct, object_id=str(group.pk)
-            ).exists()
+        self.assertFalse(group_metrics.exists())
+
+    def test_legacy_disabled_iperf3_alerts_remain_disabled(self):
+        app_label = AlertSettings._meta.app_label
+        migration = (
+            "0014_alertsettings_is_active_overridden"
+            if app_label == "monitoring"
+            else "0006_alertsettings_is_active_overridden"
+        )
+        state = MigrationLoader(connection).project_state((app_label, migration))
+        HistoricalMetric = state.apps.get_model(app_label, "Metric")
+        HistoricalAlert = state.apps.get_model(app_label, "AlertSettings")
+        for name, configuration, active in (
+            ("Disabled Iperf3", "iperf3", False),
+            ("Enabled Iperf3", "iperf3", True),
+            ("Disabled Ping", "ping", False),
+        ):
+            metric = HistoricalMetric.objects.create(
+                name=name, key=name, configuration=configuration
+            )
+            HistoricalAlert.objects.create(metric=metric, is_active=active)
+        preserve_disabled_iperf3_alerts(
+            state.apps, SimpleNamespace(connection=connection)
+        )
+        self.assertEqual(
+            list(
+                HistoricalAlert.objects.filter(is_active_overridden=True).values_list(
+                    "metric__name", flat=True
+                )
+            ),
+            ["Disabled Iperf3"],
         )
 
     def test_device_group_alert_settings_is_active(self):

@@ -1,3 +1,5 @@
+from collections import defaultdict
+
 from cache_memoize import cache_memoize
 from django.contrib.contenttypes.models import ContentType
 from swapper import load_model
@@ -145,7 +147,11 @@ def _save_check_is_active(device, check, is_active, critical_types):
         return
     check.is_active = is_active
     check.save(update_fields=["is_active", "modified"])
-    if not is_active and check.check_type in critical_types:
+    if (
+        not is_active
+        and check.check_type in critical_types
+        and not device.is_deactivated()
+    ):
         _update_status_unknown(device)
 
 
@@ -165,38 +171,29 @@ def sync_device_checks(device, group=_GROUP_UNSET, reset_unspecified=False):
         group = device.group if device.group_id else None
     group_checks = list(get_group_checks(group)) if group is not None else []
     device_ct = ContentType.objects.get_for_model(Device)
-    existing = {
-        check.check_type: check
-        for check in Check.objects.filter(
-            content_type=device_ct, object_id=str(device.pk)
-        )
-    }
+    existing = defaultdict(list)
+    names = set()
+    for check in Check.objects.filter(
+        content_type=device_ct, object_id=str(device.pk)
+    ).iterator():
+        existing[check.check_type].append(check)
+        names.add(check.name)
     if not group_checks:
         if reset_unspecified:
             critical_types = _critical_check_types()
-            for check in existing.values():
-                _save_check_is_active(
-                    device,
-                    check,
-                    get_default_is_active(check.check_type),
-                    critical_types,
-                )
+            for check_type, checks in existing.items():
+                is_active = get_default_is_active(check_type)
+                for check in checks:
+                    _save_check_is_active(device, check, is_active, critical_types)
             _create_missing_auto_checks(device, existing)
         return
     critical_types = _critical_check_types()
     group_check_types = set()
     for group_check in group_checks:
         group_check_types.add(group_check.check_type)
-        device_check = existing.get(group_check.check_type)
-        if device_check is None:
-            name = group_check.name
-            if Check.objects.filter(
-                content_type=device_ct,
-                object_id=str(device.pk),
-                name=name,
-            ).exists():
-                suffix = group_check.check_type.rsplit(".", 1)[-1]
-                name = f"{name} ({suffix})"
+        device_checks = existing.get(group_check.check_type)
+        if not device_checks:
+            name = _available_check_name(group_check, names)
             device_check = Check(
                 name=name,
                 check_type=group_check.check_type,
@@ -206,13 +203,33 @@ def sync_device_checks(device, group=_GROUP_UNSET, reset_unspecified=False):
             )
             device_check.full_clean()
             device_check.save()
+            existing[group_check.check_type].append(device_check)
+            names.add(device_check.name)
         else:
-            _save_check_is_active(
-                device, device_check, group_check.is_active, critical_types
-            )
-    for check_type, device_check in existing.items():
+            for check in device_checks:
+                _save_check_is_active(
+                    device, check, group_check.is_active, critical_types
+                )
+    for check_type, checks in existing.items():
         if check_type not in group_check_types:
-            _save_check_is_active(device, device_check, False, critical_types)
+            for check in checks:
+                _save_check_is_active(device, check, False, critical_types)
+
+
+def _available_check_name(group_check, names):
+    base = group_check.name
+    if base not in names:
+        return base
+    max_length = group_check._meta.get_field("name").max_length
+    label = group_check.check_type.rsplit(".", 1)[-1]
+    index = 1
+    while True:
+        number = "" if index == 1 else f" {index}"
+        suffix = f" ({label[: max_length - len(number) - 3]}{number})"
+        name = f"{base[: max_length - len(suffix)]}{suffix}"
+        if name not in names:
+            return name
+        index += 1
 
 
 def sync_group_devices(group):

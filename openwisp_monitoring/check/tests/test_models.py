@@ -578,6 +578,91 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
         self.assertFalse(Check.objects.filter(pk=group_config.pk).exists())
         self.assertTrue(Check.objects.filter(pk=device_ping.pk).exists())
 
+    @patch("openwisp_monitoring.check.classes.Ping.timed_check", return_value=None)
+    def test_run_checks_skips_effectively_disabled_check(self, timed_check):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group, is_active=False
+        )
+        device = self._create_device(organization=org, group=group)
+        device_checks = Check.objects.filter(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        self.assertEqual(device_checks.update(is_active=True), 1)
+        run_checks([self._PING])
+        timed_check.assert_not_called()
+        group_ping.is_active = True
+        group_ping.save()
+        run_checks([self._PING])
+        timed_check.assert_called_once_with(store=True)
+
+    def test_group_sync_updates_all_device_checks_of_the_same_type(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        device = self._create_device(organization=org, group=group)
+        Check.objects.create(
+            name="Backup Ping", check_type=self._PING, content_object=device
+        )
+        pings = Check.objects.filter(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        self.assertEqual(pings.count(), 2)
+        group_ping.is_active = False
+        group_ping.save()
+        self.assertEqual(pings.filter(is_active=True).count(), 0)
+        group_ping.is_active = True
+        group_ping.save()
+        self.assertEqual(pings.filter(is_active=True).count(), 2)
+        Check.objects.create(
+            name="Configuration Applied",
+            check_type=self._CONFIG_APPLIED,
+            content_object=group,
+        )
+        group_ping.delete()
+        self.assertEqual(pings.filter(is_active=True).count(), 0)
+        device.group = None
+        device.save()
+        self.assertEqual(pings.filter(is_active=True).count(), 2)
+
+    def test_group_sync_uses_available_check_name_within_limit(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        device = self._create_device(organization=org, group=group)
+        pings = Check.objects.filter(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        pings.delete()
+        for name in ("P" * 64, f"{'P' * 57} (Ping)", f"{'P' * 55} (Ping 2)"):
+            Check.objects.create(
+                name=name, check_type=self._WIFI_CLIENTS, content_object=device
+            )
+        Check.objects.create(name="P" * 64, check_type=self._PING, content_object=group)
+        self.assertEqual(pings.get().name, f"{'P' * 55} (Ping 3)")
+
+    def test_group_sync_preserves_deactivated_device_status(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        device = self._create_device(organization=org, group=group)
+        device.deactivate()
+        self.assertEqual(device.monitoring.status, "deactivated")
+        group_ping.is_active = False
+        group_ping.save()
+        device.monitoring.refresh_from_db()
+        self.assertEqual(device.monitoring.status, "deactivated")
+
     def test_check_without_type_validation(self):
         check = Check(name="Ping", check_type="")
         with self.assertRaises(ValidationError) as error:
