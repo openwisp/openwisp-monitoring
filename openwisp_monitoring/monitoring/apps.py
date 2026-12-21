@@ -8,6 +8,7 @@ from openwisp_utils.admin_theme.menu import register_menu_group
 
 from ..db import timeseries_db
 from .configuration import get_metric_configuration, register_metric_notifications
+from .utils import delete_group_metrics, ensure_group_metrics
 
 
 class MonitoringConfig(AppConfig):
@@ -23,6 +24,31 @@ class MonitoringConfig(AppConfig):
             register_metric_notifications(metric_name, metric_config)
         self.register_menu_groups()
         self.connect_metric_signals()
+        self.connect_device_group_signals()
+
+    @classmethod
+    def connect_device_group_signals(cls):
+        DeviceGroup = load_model("config", "DeviceGroup")
+        post_save.connect(
+            cls.device_group_post_save_receiver,
+            sender=DeviceGroup,
+            dispatch_uid="monitoring_device_group_metrics_created",
+        )
+        post_delete.connect(
+            cls.device_group_post_delete_receiver,
+            sender=DeviceGroup,
+            dispatch_uid="monitoring_device_group_metrics_deleted",
+        )
+
+    @staticmethod
+    def device_group_post_save_receiver(sender, instance, created, **kwargs):
+        if kwargs.get("raw"):
+            return
+        ensure_group_metrics(instance)
+
+    @staticmethod
+    def device_group_post_delete_receiver(sender, instance, **kwargs):
+        delete_group_metrics(instance)
 
     def register_menu_groups(self):
         register_menu_group(

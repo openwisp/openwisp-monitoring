@@ -10,6 +10,12 @@ from openwisp_utils.base import TimeStampedEditableModel
 
 from ...utils import transaction_on_commit
 from .. import settings as app_settings
+from ..group import (
+    get_effective_is_active,
+    get_effective_params,
+    group_has_checks,
+    is_group_check,
+)
 from ..tasks import auto_create_check
 
 
@@ -68,7 +74,12 @@ class AbstractCheck(TimeStampedEditableModel):
         return "{0} ({1}: {2})".format(self.name, model_name, obj)
 
     def clean(self):
-        self.check_instance.validate()
+        if not self.check_type:
+            return
+        if is_group_check(self):
+            self.check_instance.validate_params()
+        else:
+            self.check_instance.validate()
 
     def full_clean(self, *args, **kwargs):
         # The name of the check will be the same as the
@@ -87,10 +98,20 @@ class AbstractCheck(TimeStampedEditableModel):
     def check_instance(self):
         """Returns the check class instance."""
         check_class = self.check_class
-        return check_class(check=self, params=self.params)
+        return check_class(check=self, params=self.effective_params)
+
+    @property
+    def effective_params(self):
+        return get_effective_params(self)
+
+    @property
+    def effective_is_active(self):
+        return get_effective_is_active(self)
 
     def perform_check(self, store=True):
         """Initializes check instance and calls the check method."""
+        if is_group_check(self) or not self.effective_is_active:
+            return
         if (
             hasattr(self.content_object, "is_deactivated")
             and self.content_object.is_deactivated()
@@ -117,6 +138,15 @@ def _auto_check_receiver(sender, instance, **kwargs):
     model = sender.__name__.lower()
     app_label = sender._meta.app_label
     object_id = str(instance.pk)
+    if (
+        getattr(instance, "group_id", None)
+        and instance.group is not None
+        and group_has_checks(instance.group)
+    ):
+        from ..tasks import sync_device_checks
+
+        sync_device_checks.delay(object_id)
+        return
 
     for class_string, name, auto_create_setting in app_settings.CHECK_CLASSES:
         if not getattr(app_settings, auto_create_setting):

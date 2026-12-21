@@ -6,6 +6,8 @@ from swapper import load_model
 
 from openwisp_utils.admin import TimeReadonlyAdminMixin
 
+from ..utils import get_device_group_content_type
+
 Chart = load_model("monitoring", "Chart")
 Metric = load_model("monitoring", "Metric")
 AlertSettings = load_model("monitoring", "AlertSettings")
@@ -16,13 +18,35 @@ Organization = load_model("openwisp_users", "Organization")
 class AlertSettingsForm(ModelForm):
     def __init__(self, *args, **kwargs):
         instance = kwargs.get("instance")
+        self._original_is_active = None
+        self._original_is_active_overridden = None
         if instance:
+            self._original_is_active = instance.is_active
+            self._original_is_active_overridden = instance.is_active_overridden
             kwargs["initial"] = {
                 "custom_tolerance": instance.tolerance,
                 "custom_threshold": instance.threshold,
                 "custom_operator": instance.operator,
             }
+            if (
+                instance.metric_id
+                and not instance._default_is_active
+                and not instance.is_active
+            ):
+                kwargs["initial"]["is_active"] = instance.effective_is_active
         super().__init__(*args, **kwargs)
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        if "is_active" in self.changed_data:
+            instance.is_active_overridden = True
+        elif self._original_is_active is not None:
+            instance.is_active = self._original_is_active
+            instance.is_active_overridden = self._original_is_active_overridden
+        if commit:
+            instance.save()
+            self.save_m2m()
+        return instance
 
 
 class AlertSettingsInline(TimeReadonlyAdminMixin, admin.StackedInline):
@@ -72,3 +96,10 @@ class MetricAdmin(TimeReadonlyAdminMixin, VersionAdmin):
         if model == Chart:
             options["follow"] = (*options["follow"], "metric")
         return super().reversion_register(model, **options)
+
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .exclude(content_type=get_device_group_content_type())
+        )

@@ -82,6 +82,50 @@ page as shown below:
     :target: https://raw.githubusercontent.com/openwisp/openwisp-monitoring/docs/docs/1.1/inline-permissions.png
     :align: center
 
+Customizing Checks and Alert Settings per Device Group
+------------------------------------------------------
+
+The **Device Group** administration page includes **Checks** and **Alert
+Settings** sections, which allow configuring monitoring defaults for all
+the devices belonging to the group.
+
+The **Checks** section defines the checks applied to devices in the group:
+
+- Adding a check creates the corresponding check on existing devices in
+  the group and on devices added later.
+- ``is_active`` controls whether the check runs. Disabling a group check
+  disables the check on all devices in the group.
+- ``params`` are inherited by device checks which have empty ``params``.
+  Non-empty device-level ``params`` override the group-level parameters.
+- Checks not present in the group configuration are disabled on devices in
+  the group.
+- If a group has more than one check of the same type, the check with the
+  lowest ID controls activation and inherited parameters.
+- Group checks cannot be deleted from the administration page; disable
+  them instead. Adding an existing device to an empty group leaves its
+  checks unchanged unless it is leaving a group with configured checks.
+  When devices leave a group with configured checks for no group or an
+  empty group, or the group's last check is removed programmatically,
+  device checks return to their automatic defaults and missing automatic
+  checks are created.
+
+The **Alert Settings** section allows configuring ``is_active``,
+``operator``, ``threshold`` and ``tolerance`` for each metric at the group
+level. Empty device-level custom alert settings inherit the values
+configured on the group and fall back to the metric defaults when the
+group does not customize them. Non-empty device-level custom values always
+override the group configuration, while values equal to the group
+configuration remain inherited rather than becoming device overrides. For
+devices belonging to a group that configures alert settings for a metric,
+alerts are enabled only when both the device and group ``is_active``
+settings are enabled. Group Iperf3 alert settings are created inactive by
+default, matching device Iperf3 settings; enabling the group setting
+activates new default-off Iperf3 device rows unless the device setting was
+explicitly disabled. Iperf3 alerts that were inactive before the upgrade
+stay disabled because older releases did not record whether the setting
+was explicitly turned off. Disabling the group setting always disables
+alerts for the metric.
+
 How is Historical Data Handled?
 -------------------------------
 

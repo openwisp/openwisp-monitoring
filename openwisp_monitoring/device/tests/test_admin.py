@@ -1,4 +1,6 @@
 from copy import deepcopy
+from html.parser import HTMLParser
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
@@ -6,6 +8,7 @@ from django.contrib.contenttypes.forms import generic_inlineformset_factory
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import connection
+from django.forms import modelform_factory
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils.timezone import datetime, now, timedelta
@@ -13,11 +16,15 @@ from freezegun import freeze_time
 from swapper import get_model_name, load_model
 
 from openwisp_controller.config.tests.test_admin import TestImportExportMixin
-from openwisp_controller.config.tests.utils import CreateDeviceGroupMixin
+from openwisp_controller.config.tests.utils import (
+    CreateDeviceGroupMixin,
+    CreateDeviceMixin,
+)
 from openwisp_controller.geo.tests.utils import TestGeoMixin
 from openwisp_users.tests.utils import TestMultitenantAdminMixin
 
 from ...check.settings import CHECK_CLASSES
+from ...monitoring.admin import AlertSettingsForm
 from ..admin import CheckInline, CheckInlineFormSet
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
@@ -34,11 +41,431 @@ Check = load_model("check", "Check")
 ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 # needed for config.geo
 Device = load_model("config", "Device")
+DeviceGroup = load_model("config", "DeviceGroup")
 DeviceLocation = load_model("geo", "DeviceLocation")
 Location = load_model("geo", "Location")
 # model_name changes if swapped
 check_model_name = get_model_name("check", "Check").lower().replace(".", "-")
 metric_model_name = get_model_name("monitoring", "Metric").lower().replace(".", "-")
+
+
+class _AdminFormDataParser(HTMLParser):
+    """Extracts browser-submitted form fields from a rendered admin page."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_form = False
+        self.data = {}
+        self.select = None
+        self.textarea = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            form_id = attrs.get("id", "")
+            if form_id.endswith("_form") and form_id != "logout-form":
+                self.in_form = True
+            return
+        if not self.in_form:
+            return
+        if tag == "input":
+            name = attrs.get("name", "")
+            if not name or "__prefix__" in name:
+                return
+            input_type = attrs.get("type", "text")
+            if input_type in ("submit", "button", "image", "file", "reset"):
+                return
+            if input_type in ("checkbox", "radio"):
+                if "checked" in attrs:
+                    self.data[name] = attrs.get("value", "on")
+            else:
+                self.data[name] = attrs.get("value", "")
+        elif tag == "select":
+            name = attrs.get("name", "")
+            if not name or "__prefix__" in name:
+                return
+            self.select = {
+                "name": name,
+                "multiple": "multiple" in attrs,
+                "values": [],
+            }
+        elif tag == "option" and self.select is not None:
+            if "selected" in attrs:
+                self.select["values"].append(attrs.get("value", ""))
+        elif tag == "textarea":
+            name = attrs.get("name", "")
+            if not name or "__prefix__" in name:
+                return
+            self.textarea = {"name": name, "data": []}
+
+    def handle_data(self, data):
+        if self.textarea is not None:
+            self.textarea["data"].append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.in_form = False
+        elif tag == "select" and self.select is not None:
+            values = self.select["values"]
+            name = self.select["name"]
+            self.data[name] = (
+                values if self.select["multiple"] else values[0] if values else ""
+            )
+            self.select = None
+        elif tag == "textarea" and self.textarea is not None:
+            self.data[self.textarea["name"]] = "".join(self.textarea["data"])
+            self.textarea = None
+
+
+def _admin_post_data(response):
+    parser = _AdminFormDataParser()
+    parser.feed(response.content.decode())
+    return parser.data
+
+
+class TestDeviceGroupAdmin(CreateDeviceMixin, TestCase):
+    _PING = CHECK_CLASSES[0][0]
+
+    def setUp(self):
+        self.client.force_login(self._create_admin())
+        self.enterContext(
+            patch(
+                "openwisp_monitoring.db.timeseries_db.get_list_query", return_value=[]
+            )
+        )
+        self.enterContext(patch("openwisp_monitoring.db.timeseries_db.delete_series"))
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_device_group_monitoring_inlines(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+            args=[group.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "check-content_type-object_id-0-is_active")
+        self.assertContains(response, "check-content_type-object_id-0-params")
+        self.assertNotContains(response, "check-content_type-object_id-0-DELETE")
+        self.assertContains(response, "alertsettings-0-is_active")
+        self.assertContains(response, "alertsettings-0-custom_operator")
+        self.assertContains(response, "alertsettings-0-custom_threshold")
+        self.assertContains(response, "alertsettings-0-custom_tolerance")
+
+    def test_device_group_monitoring_inlines_post(self):
+        org = self._create_org()
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_add"
+        )
+        group_check_prefix = f"{check_model_name}-content_type-object_id"
+        group_metric_prefix = f"{metric_model_name}-content_type-object_id"
+        data = {
+            "name": "Routers",
+            "organization": str(org.pk),
+            "description": "",
+            "context": "{}",
+            "meta_data": "{}",
+            f"{group_check_prefix}-TOTAL_FORMS": "1",
+            f"{group_check_prefix}-INITIAL_FORMS": "0",
+            f"{group_check_prefix}-MIN_NUM_FORMS": "0",
+            f"{group_check_prefix}-MAX_NUM_FORMS": "1000",
+            f"{group_check_prefix}-0-is_active": "on",
+            f"{group_check_prefix}-0-check_type": self._PING,
+            f"{group_check_prefix}-0-params": '{"count": 3}',
+            f"{group_metric_prefix}-TOTAL_FORMS": "0",
+            f"{group_metric_prefix}-INITIAL_FORMS": "0",
+            f"{group_metric_prefix}-MIN_NUM_FORMS": "0",
+            f"{group_metric_prefix}-MAX_NUM_FORMS": "1000",
+        }
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        group = DeviceGroup.objects.get(name="Routers", organization=org)
+        group_check = Check.objects.get(
+            content_type=ContentType.objects.get_for_model(DeviceGroup),
+            object_id=str(group.pk),
+            check_type=self._PING,
+        )
+        self.assertEqual(group_check.params, {"count": 3})
+
+    def test_device_group_admin_check_type_is_readonly_for_existing_rows(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            device = self._create_device(organization=org, group=group)
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+            args=[group.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
+        prefix = f"{check_model_name}-content_type-object_id-0"
+        self.assertEqual(data[f"{prefix}-check_type"], self._PING)
+        data[f"{prefix}-check_type"] = CHECK_CLASSES[1][0]
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        group_ping.refresh_from_db()
+        self.assertEqual(group_ping.check_type, self._PING)
+        device_checks = Check.objects.filter(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+        )
+        self.assertTrue(
+            device_checks.filter(check_type=self._PING, is_active=True).exists()
+        )
+        self.assertFalse(device_checks.filter(check_type=CHECK_CLASSES[1][0]).exists())
+
+    def test_device_group_change_view_checks_permission_before_metrics(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        Metric.objects.filter(content_type=group_ct, object_id=str(group.pk)).delete()
+        staff = self._create_user(
+            username="no-group-perm",
+            email="no-group-perm@example.com",
+            is_staff=True,
+        )
+        self.client.force_login(staff)
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+            args=[group.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(
+            Metric.objects.filter(
+                content_type=group_ct, object_id=str(group.pk)
+            ).exists(),
+            "Unauthorized admin GET must not create group metrics",
+        )
+
+    def test_device_group_admin_default_extra_check_row(self):
+        org = self._create_org()
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_add"
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
+        group_check_prefix = f"{check_model_name}-content_type-object_id"
+        self.assertEqual(data[f"{group_check_prefix}-0-check_type"], "")
+        self.assertEqual(data[f"{group_check_prefix}-0-is_active"], "on")
+        self.assertEqual(data[f"{group_check_prefix}-0-params"].strip(), "{}")
+        data["name"] = "Routers"
+        data["organization"] = str(org.pk)
+        self._strip_check_initial_data(data, group_check_prefix)
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        group = DeviceGroup.objects.get(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        self.assertFalse(
+            Check.objects.filter(
+                content_type=group_ct, object_id=str(group.pk)
+            ).exists()
+        )
+        with self.subTest("Untouched extra check row on change view"):
+            change_url = reverse(
+                f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+                args=[group.pk],
+            )
+            response = self.client.get(change_url)
+            self.assertEqual(response.status_code, 200)
+            data = _admin_post_data(response)
+            data["name"] = "Routers updated"
+            self._strip_check_initial_data(data, group_check_prefix)
+            response = self.client.post(change_url, data)
+            self.assertEqual(response.status_code, 302)
+            group.refresh_from_db()
+            self.assertEqual(group.name, "Routers updated")
+            self.assertFalse(
+                Check.objects.filter(
+                    content_type=group_ct, object_id=str(group.pk)
+                ).exists()
+            )
+
+    @staticmethod
+    def _strip_check_initial_data(data, prefix):
+        # The default extra row is also valid when the client does not send
+        # hidden JSON initial fields (e.g. omitted by custom import scripts).
+        for key in list(data):
+            if key.startswith(f"initial-{prefix}"):
+                del data[key]
+
+    def test_device_group_admin_nested_alert_settings_inline_post(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        url = reverse(
+            f"admin:{DeviceGroup._meta.app_label}_{DeviceGroup._meta.model_name}_change",
+            args=[group.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_metrics = list(
+            Metric.objects.filter(
+                content_type=group_ct, object_id=str(group.pk)
+            ).order_by("name")
+        )
+        ping_index = next(
+            index
+            for index, metric in enumerate(group_metrics)
+            if metric.configuration == "ping"
+        )
+        prefix = (
+            f"{metric_model_name}-content_type-object_id-{ping_index}-alertsettings"
+        )
+        data[f"{prefix}-0-custom_operator"] = ">"
+        data[f"{prefix}-0-custom_threshold"] = "12"
+        data[f"{prefix}-0-custom_tolerance"] = "5"
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        alert_settings = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        ).alertsettings
+        self.assertEqual(alert_settings.custom_operator, ">")
+        self.assertEqual(alert_settings.custom_threshold, 12)
+        self.assertEqual(alert_settings.custom_tolerance, 5)
+
+    def test_device_admin_alert_settings_inherit_from_group(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_alert = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        ).alertsettings
+        group_alert.custom_operator = ">"
+        group_alert.custom_threshold = 5
+        group_alert.custom_tolerance = 10
+        group_alert.save()
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_metric, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        device_alert = AlertSettings.objects.create(metric=device_metric)
+        url = reverse(
+            f"admin:{Device._meta.app_label}_{Device._meta.model_name}_change",
+            args=[device.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
+        prefix = f"{metric_model_name}-content_type-object_id-0-alertsettings-0"
+        self.assertEqual(data[f"{prefix}-custom_operator"], ">")
+        self.assertEqual(float(data[f"{prefix}-custom_threshold"]), 5)
+        self.assertEqual(data[f"{prefix}-custom_tolerance"], "10")
+        data[f"{prefix}-custom_tolerance"] = "11"
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        device_alert.refresh_from_db()
+        self.assertIsNone(
+            device_alert.custom_operator,
+            "Inherited group operator must not be pinned on the device",
+        )
+        self.assertIsNone(
+            device_alert.custom_threshold,
+            "Inherited group threshold must not be pinned on the device",
+        )
+        self.assertEqual(device_alert.custom_tolerance, 11)
+        group_alert.custom_threshold = 7
+        group_alert.save()
+        device_alert.refresh_from_db()
+        self.assertEqual(device_alert.threshold, 7)
+        with self.subTest("Clearing device custom values keeps group inheritance"):
+            response = self.client.get(url)
+            data = _admin_post_data(response)
+            for field in ("custom_operator", "custom_threshold", "custom_tolerance"):
+                data[f"{prefix}-{field}"] = ""
+            response = self.client.post(url, data)
+            self.assertEqual(response.status_code, 302)
+            self.assertTrue(AlertSettings.objects.filter(pk=device_alert.pk).exists())
+            device_alert.refresh_from_db()
+            self.assertIsNone(device_alert.custom_operator)
+            self.assertIsNone(device_alert.custom_threshold)
+            self.assertIsNone(device_alert.custom_tolerance)
+            self.assertEqual(device_alert.threshold, 7)
+        with self.subTest("Unchecking device alert is_active disables alerts"):
+            response = self.client.get(url)
+            data = _admin_post_data(response)
+            data.pop(f"{prefix}-is_active", None)
+            response = self.client.post(url, data)
+            self.assertEqual(response.status_code, 302)
+            device_alert.refresh_from_db()
+            self.assertFalse(device_alert.is_active)
+            self.assertFalse(device_alert.effective_is_active)
+
+    def test_device_admin_iperf3_save_does_not_pin_group_effective_is_active(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_alert = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="iperf3",
+        ).alertsettings
+        group_alert.is_active = True
+        group_alert.save()
+        device = self._create_device(organization=org, group=group)
+        device_ct = ContentType.objects.get_for_model(Device)
+        Metric.objects.filter(content_type=device_ct, object_id=str(device.pk)).delete()
+        device_iperf3, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="iperf3",
+        )
+        device_alert = AlertSettings.objects.create(
+            metric=device_iperf3, is_active=False
+        )
+        self.assertTrue(device_alert.effective_is_active)
+        url = reverse(
+            f"admin:{Device._meta.app_label}_{Device._meta.model_name}_change",
+            args=[device.pk],
+        )
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        data = _admin_post_data(response)
+        prefix = f"{metric_model_name}-content_type-object_id-0-alertsettings-0"
+        self.assertEqual(data[f"{prefix}-is_active"], "on")
+        data[f"{prefix}-custom_tolerance"] = "5"
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302)
+        device_alert.refresh_from_db()
+        self.assertFalse(device_alert.is_active)
+        self.assertFalse(device_alert.is_active_overridden)
+        self.assertTrue(device_alert.effective_is_active)
+
+        form = modelform_factory(
+            AlertSettings,
+            form=AlertSettingsForm,
+            fields=("is_active", "custom_tolerance"),
+        )
+        self.assertTrue(form(instance=device_alert)["is_active"].value())
+        inherit = form(
+            {"is_active": "on", "custom_tolerance": 7}, instance=device_alert
+        )
+        self.assertTrue(inherit.is_valid(), inherit.errors)
+        device_alert = inherit.save()
+        self.assertFalse(device_alert.is_active)
+        self.assertFalse(device_alert.is_active_overridden)
+        disable = form({"custom_tolerance": 7}, instance=device_alert)
+        self.assertTrue(disable.is_valid(), disable.errors)
+        disable.save()
+        device_alert.refresh_from_db()
+        self.assertTrue(device_alert.is_active_overridden)
+        self.assertFalse(device_alert.effective_is_active)
 
 
 class TestAdmin(

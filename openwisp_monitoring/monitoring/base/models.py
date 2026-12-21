@@ -21,7 +21,12 @@ from pytz import timezone as tz
 from pytz import utc
 from swapper import get_model_name
 
-from openwisp_monitoring.monitoring.utils import clean_timeseries_data_key
+from openwisp_monitoring.monitoring.utils import (
+    clean_timeseries_data_key,
+    get_group_alert_settings,
+    invalidate_group_metric_cache,
+    is_group_metric,
+)
 from openwisp_utils.base import TimeStampedEditableModel
 
 from ...db import default_chart_query, timeseries_db
@@ -209,6 +214,13 @@ class AbstractMetric(TimeStampedEditableModel):
 
     @classmethod
     def invalidate_cache(cls, instance, *args, **kwargs):
+        if is_group_metric(instance):
+            invalidate_group_metric_cache(
+                instance.object_id,
+                configuration=instance.configuration,
+                key=instance.key,
+                using=instance._state.db,
+            )
         lookup = {
             "name": instance.name,
             "key": instance.key,
@@ -363,7 +375,7 @@ class AbstractMetric(TimeStampedEditableModel):
         # to send an alert.
         if (
             not (first_time and self.is_healthy_tolerant)
-            and alert_settings.is_active
+            and alert_settings.effective_is_active
             and send_alert
         ):
             self._notify_users(notification_type, alert_settings)
@@ -857,6 +869,9 @@ class AbstractAlertSettings(TimeStampedEditableModel):
         "an alert is sent? A value of zero means the alert is sent immediately"
     )
     _ALERTSETTINGS_OPERATORS = (("<", _("less than")), (">", _("greater than")))
+    # Iperf3 creates device alert settings with is_active=False by default;
+    # a group's is_active=True is allowed to enable those default-off rows.
+    _DEFAULT_INACTIVE_CONFIGURATIONS = {"iperf3"}
     is_active = models.BooleanField(
         _("Alerts enabled"),
         default=True,
@@ -865,6 +880,7 @@ class AbstractAlertSettings(TimeStampedEditableModel):
             "disable this alert for this object and all users"
         ),
     )
+    is_active_overridden = models.BooleanField(default=False, editable=False)
     metric = models.OneToOneField(
         get_model_name("monitoring", "Metric"), on_delete=models.CASCADE
     )
@@ -903,12 +919,16 @@ class AbstractAlertSettings(TimeStampedEditableModel):
         Metric.invalidate_cache(instance.metric)
 
     def full_clean(self, *args, **kwargs):
-        if self.custom_threshold == self.config_dict["threshold"]:
-            self.custom_threshold = None
-        if self.custom_tolerance == self.config_dict["tolerance"]:
-            self.custom_tolerance = None
-        if self.custom_operator == self.config_dict["operator"]:
-            self.custom_operator = None
+        group = None if is_group_metric(self.metric) else self.group_alert_settings
+        config = self.config_dict
+        for field in ("threshold", "tolerance", "operator"):
+            custom_field = f"custom_{field}"
+            group_value = None
+            if group is not None:
+                group_value = getattr(group, custom_field)
+            inherited_value = group_value if group_value is not None else config[field]
+            if getattr(self, custom_field) == inherited_value:
+                setattr(self, custom_field, None)
         return super().full_clean(*args, **kwargs)
 
     @property
@@ -918,22 +938,72 @@ class AbstractAlertSettings(TimeStampedEditableModel):
         )
 
     @property
+    def group_alert_settings(self):
+        return get_group_alert_settings(self)
+
+    @property
     def threshold(self):
-        if self.custom_threshold is None:
-            return self.config_dict["threshold"]
-        return self.custom_threshold
+        if self.custom_threshold is not None:
+            return self.custom_threshold
+        group = self.group_alert_settings
+        if group is not None and group.custom_threshold is not None:
+            return group.custom_threshold
+        return self.config_dict["threshold"]
 
     @property
     def tolerance(self):
-        if self.custom_tolerance is None:
-            return self.config_dict["tolerance"]
-        return self.custom_tolerance
+        if self.custom_tolerance is not None:
+            return self.custom_tolerance
+        group = self.group_alert_settings
+        if group is not None and group.custom_tolerance is not None:
+            return group.custom_tolerance
+        return self.config_dict["tolerance"]
 
     @property
     def operator(self):
-        if self.custom_operator is None:
-            return self.config_dict["operator"]
-        return self.custom_operator
+        if self.custom_operator is not None:
+            return self.custom_operator
+        group = self.group_alert_settings
+        if group is not None and group.custom_operator is not None:
+            return group.custom_operator
+        return self.config_dict["operator"]
+
+    @property
+    def _default_is_active(self):
+        return self.metric.configuration not in self._DEFAULT_INACTIVE_CONFIGURATIONS
+
+    def save(self, *args, **kwargs):
+        previous = None
+        if self.pk:
+            previous = (
+                type(self)
+                .objects.filter(pk=self.pk)
+                .values_list("is_active", flat=True)
+                .first()
+            )
+        if previous is not None:
+            if previous != self.is_active:
+                self.is_active_overridden = True
+        elif self.is_active != self._default_is_active:
+            self.is_active_overridden = True
+        if self.is_active_overridden and kwargs.get("update_fields") is not None:
+            kwargs["update_fields"] = set(kwargs["update_fields"]) | {
+                "is_active_overridden"
+            }
+        return super().save(*args, **kwargs)
+
+    @property
+    def effective_is_active(self):
+        group = self.group_alert_settings
+        if group is None:
+            return self.is_active
+        if not group.is_active:
+            return False
+        if self.is_active:
+            return True
+        if self.is_active_overridden:
+            return False
+        return not self._default_is_active
 
     def _value_crossed(self, current_value):
         threshold_value = self.threshold
