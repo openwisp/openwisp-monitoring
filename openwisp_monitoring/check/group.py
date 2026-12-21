@@ -1,5 +1,4 @@
 from collections import defaultdict
-from functools import partial
 
 from cache_memoize import cache_memoize
 from django.contrib.contenttypes.models import ContentType
@@ -33,6 +32,11 @@ def group_has_checks(group):
     return get_group_checks(group).exists()
 
 
+@cache_memoize(CACHE_TIMEOUT)
+def _group_has_checks_cached(group_id):
+    return _group_checks(group_id).exists()
+
+
 def get_group_check_for_device(device, check_type):
     if not device.group_id:
         return None
@@ -55,18 +59,25 @@ def _find_group_check(group_id, check_type):
     return _group_checks(group_id).filter(check_type=check_type).first()
 
 
-def invalidate_group_check_cache(group_id, check_type, using=None):
-    transaction.on_commit(
-        partial(_get_group_check.invalidate, group_id, check_type), using=using
-    )
+def invalidate_group_check_cache(
+    group_id, check_type, using=None, *, old_check_type=None
+):
+    def invalidate():
+        _get_group_check.invalidate(group_id, check_type)
+        if old_check_type and old_check_type != check_type:
+            _get_group_check.invalidate(group_id, old_check_type)
+        _group_has_checks_cached.invalidate(group_id)
+
+    transaction.on_commit(invalidate, using=using)
 
 
-def remember_group_check_type(instance, **kwargs):
-    if not is_group_check(instance) or instance._state.adding:
+def remember_group_check_type(instance, using=None, **kwargs):
+    if not is_group_check(instance) or instance.pk is None:
         return
     Check = load_model("check", "Check")
     instance._old_group_check_type = (
-        Check.objects.filter(pk=instance.pk)
+        Check.objects.using(using)
+        .filter(pk=instance.pk)
         .values_list("check_type", flat=True)
         .first()
     )
@@ -104,7 +115,9 @@ def get_effective_is_active(check):
         return check.is_active
     group_check = get_group_check_for_device(device, check.check_type)
     if group_check is None:
-        return not _group_checks(device.group_id).exists()
+        if transaction.get_connection(device._state.db).in_atomic_block:
+            return not _group_checks(device.group_id).exists()
+        return not _group_has_checks_cached(device.group_id)
     return group_check.is_active
 
 
@@ -270,10 +283,14 @@ def handle_device_group_changed(instance, group_id, old_group_id, **kwargs):
 def handle_group_check_saved(instance, created, using=None, **kwargs):
     if not is_group_check(instance):
         return
-    invalidate_group_check_cache(instance.object_id, instance.check_type, using)
-    old_check_type = getattr(instance, "_old_group_check_type", None)
-    if old_check_type and old_check_type != instance.check_type:
-        invalidate_group_check_cache(instance.object_id, old_check_type, using)
+    invalidate_group_check_cache(
+        instance.object_id,
+        instance.check_type,
+        using,
+        old_check_type=getattr(instance, "_old_group_check_type", None),
+    )
+    if kwargs.get("raw"):
+        return
     group = instance.content_object
     if group is not None:
         sync_group_devices(group)

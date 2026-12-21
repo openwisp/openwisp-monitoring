@@ -6,9 +6,9 @@ from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, connection, transaction
 from django.db.migrations.loader import MigrationLoader
-from django.test import TestCase, tag
+from django.test import TestCase, TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from freezegun import freeze_time
@@ -18,7 +18,7 @@ from openwisp_utils.tests import catch_signal
 
 from .. import settings as app_settings
 from ..exceptions import InvalidChartConfigException, InvalidMetricConfigException
-from ..migrations import preserve_disabled_iperf3_alerts
+from ..migrations import backfill_group_metrics, preserve_disabled_iperf3_alerts
 from ..signals import post_metric_write, pre_metric_write, threshold_crossed
 from . import TestMonitoringMixin
 
@@ -698,6 +698,27 @@ class TestModels(TestMonitoringMixin, TestCase):
             ["Disabled Iperf3"],
         )
 
+    def test_backfill_creates_group_alert_settings_for_existing_groups(self):
+        app_label = AlertSettings._meta.app_label
+        migration = (
+            "0015_backfill_group_metrics"
+            if app_label == "monitoring"
+            else "0006_alertsettings_is_active_overridden"
+        )
+        state = MigrationLoader(connection).project_state((app_label, migration))
+        group = DeviceGroup(name="Existing group", organization=self._create_org())
+        group.save_base(raw=True)
+        metrics = Metric.objects.filter(
+            content_type=ContentType.objects.get_for_model(DeviceGroup),
+            object_id=str(group.pk),
+        )
+        self.assertFalse(metrics.exists())
+        backfill_group_metrics(state.apps, SimpleNamespace(connection=connection))
+        self.assertTrue(metrics.get(configuration="ping").alertsettings.is_active)
+        iperf3 = metrics.get(configuration="iperf3").alertsettings
+        self.assertFalse(iperf3.is_active)
+        self.assertFalse(iperf3.is_active_overridden)
+
     def test_device_group_alert_settings_is_active(self):
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)
@@ -825,7 +846,10 @@ class TestModels(TestMonitoringMixin, TestCase):
         self.assertEqual(device_alert.operator, "<")
         self.assertEqual(device_alert.tolerance, 30)
 
-    def test_device_group_alert_settings_lookup_cached(self):
+
+class TestGroupAlertSettingsCache(TestMonitoringMixin, TransactionTestCase):
+    def test_group_alert_settings_cache_follows_commit_and_rollback(self):
+        self.addCleanup(cache.clear)
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)
         group_ct = ContentType.objects.get_for_model(DeviceGroup)
@@ -873,3 +897,14 @@ class TestModels(TestMonitoringMixin, TestCase):
             [],
             "Group alert settings lookup must be cached per metric group",
         )
+        with transaction.atomic():
+            group_alert.custom_threshold = 6
+            group_alert.save()
+            self.assertEqual(device_alert.threshold, 6)
+            transaction.set_rollback(True)
+        self.assertEqual(device_alert.threshold, 5)
+        with transaction.atomic():
+            group_alert.custom_threshold = 7
+            group_alert.save()
+            self.assertEqual(device_alert.threshold, 7)
+        self.assertEqual(device_alert.threshold, 7)

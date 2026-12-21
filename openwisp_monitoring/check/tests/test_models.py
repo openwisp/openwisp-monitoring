@@ -3,6 +3,8 @@ from unittest.mock import patch
 from uuid import UUID
 
 from django.contrib.contenttypes.models import ContentType
+from django.core import serializers
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import connection, transaction
 from django.test import TransactionTestCase, tag
@@ -10,6 +12,8 @@ from django.test.utils import CaptureQueriesContext
 from django.utils.timezone import now
 from freezegun import freeze_time
 from swapper import load_model
+
+from openwisp_controller.config.tests.utils import CreateDeviceMixin
 
 from ...device.tests import TestDeviceMonitoringMixin
 from .. import settings as app_settings
@@ -661,28 +665,6 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
         run_checks([self._PING])
         timed_check.assert_called_once_with(store=True)
 
-    @patch(
-        "openwisp_monitoring.check.classes.ConfigApplied.timed_check", return_value=None
-    )
-    def test_run_checks_skips_check_omitted_by_group(self, timed_check):
-        org = self._create_org()
-        group = DeviceGroup.objects.create(name="Routers", organization=org)
-        group_ping = Check.objects.create(
-            name="Ping", check_type=self._PING, content_object=group
-        )
-        device = self._create_device(organization=org, group=group)
-        Check.objects.create(
-            name="Configuration Applied",
-            check_type=self._CONFIG_APPLIED,
-            content_object=device,
-        )
-        run_checks([self._CONFIG_APPLIED])
-        timed_check.assert_not_called()
-
-        group_ping.delete()
-        run_checks([self._CONFIG_APPLIED])
-        timed_check.assert_called_once_with(store=True)
-
     def test_group_sync_updates_all_device_checks_of_the_same_type(self):
         org = self._create_org()
         group = DeviceGroup.objects.create(name="Routers", organization=org)
@@ -938,3 +920,118 @@ class TestModels(AutoWifiClientCheck, TestDeviceMonitoringMixin, TransactionTest
             "Removing the last group check must restore automatic checks",
         )
         self.assertTrue(all(device_checks.values_list("is_active", flat=True)))
+
+
+class TestGroupChecks(CreateDeviceMixin, TransactionTestCase):
+    _PING = app_settings.CHECK_CLASSES[0][0]
+    _CONFIG_APPLIED = app_settings.CHECK_CLASSES[1][0]
+
+    def setUp(self):
+        self.addCleanup(cache.clear)
+        self.enterContext(
+            patch(
+                "openwisp_monitoring.db.timeseries_db.get_list_query", return_value=[]
+            )
+        )
+
+    @patch(
+        "openwisp_monitoring.check.classes.ConfigApplied.timed_check", return_value=None
+    )
+    def test_run_checks_skips_check_omitted_by_group(self, timed_check):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        device = self._create_device(organization=org, group=group)
+        Check.objects.create(
+            name="Configuration Applied",
+            check_type=self._CONFIG_APPLIED,
+            content_object=device,
+        )
+        run_checks([self._CONFIG_APPLIED])
+        timed_check.assert_not_called()
+
+        group_ping.delete()
+        run_checks([self._CONFIG_APPLIED])
+        timed_check.assert_called_once_with(store=True)
+
+    def test_group_check_fixture_preserves_device_checks(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        device = self._create_device(organization=org, group=group)
+        device_checks = Check.objects.filter(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+        )
+        device_checks.delete()
+        group_ping = Check(name="Ping", check_type=self._PING, content_object=group)
+        device_ping = Check(
+            name="Ping",
+            check_type=self._PING,
+            content_object=device,
+            params={"count": 4},
+            is_active=False,
+        )
+        fixture = serializers.serialize("json", [group_ping, device_ping])
+        with transaction.atomic():
+            for item in serializers.deserialize("json", fixture):
+                item.save()
+
+        restored = device_checks.get()
+        self.assertEqual(restored.pk, device_ping.pk)
+        self.assertEqual(restored.params, {"count": 4})
+        self.assertFalse(restored.is_active)
+
+    def test_fixture_update_invalidates_previous_group_check_type(self):
+        group = DeviceGroup.objects.create(
+            name="Routers", organization=self._create_org()
+        )
+        group_check = Check.objects.create(
+            name="Probe",
+            check_type=self._PING,
+            content_object=group,
+            params={"count": 4},
+        )
+        device = self._create_device(organization=group.organization, group=group)
+        device_ping = Check.objects.get(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+            check_type=self._PING,
+        )
+        self.assertEqual(device_ping.effective_params, {"count": 4})
+        group_check.check_type = self._CONFIG_APPLIED
+        group_check.params = {}
+        fixture = serializers.serialize("json", [group_check])
+        with transaction.atomic():
+            next(serializers.deserialize("json", fixture)).save()
+
+        self.assertEqual(device_ping.effective_params, {})
+        self.assertFalse(device_ping.effective_is_active)
+
+    def test_group_check_existence_cache_follows_commit_and_rollback(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        device = self._create_device(organization=org, group=group)
+        device_check = Check.objects.get(
+            content_type=ContentType.objects.get_for_model(Device),
+            object_id=str(device.pk),
+            check_type=self._CONFIG_APPLIED,
+        )
+        self.assertTrue(device_check.effective_is_active)
+        with self.assertNumQueries(0):
+            self.assertTrue(device_check.effective_is_active)
+        with transaction.atomic():
+            Check.objects.create(
+                name="Ping", check_type=self._PING, content_object=group
+            )
+            self.assertFalse(device_check.effective_is_active)
+            transaction.set_rollback(True)
+        self.assertTrue(device_check.effective_is_active)
+
+        group_ping = Check.objects.create(
+            name="Ping", check_type=self._PING, content_object=group
+        )
+        self.assertFalse(device_check.effective_is_active)
+        group_ping.delete()
+        self.assertTrue(device_check.effective_is_active)

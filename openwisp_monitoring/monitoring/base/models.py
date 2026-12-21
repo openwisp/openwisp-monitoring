@@ -219,6 +219,7 @@ class AbstractMetric(TimeStampedEditableModel):
                 instance.object_id,
                 configuration=instance.configuration,
                 key=instance.key,
+                using=instance._state.db,
             )
         lookup = {
             "name": instance.name,

@@ -1,5 +1,8 @@
+from functools import partial
+
 from cache_memoize import cache_memoize
 from django.core.exceptions import ObjectDoesNotExist
+from django.db import transaction
 from django.utils.module_loading import import_string
 from django.utils.text import slugify
 from swapper import load_model
@@ -74,6 +77,10 @@ def _group_metric_cache_key(group_id, configuration=None, key=None):
 
 @cache_memoize(CACHE_TIMEOUT, key_generator_callable=_group_metric_cache_key)
 def _get_group_metric(group_id, configuration=None, key=None):
+    return _find_group_metric(group_id, configuration=configuration, key=key)
+
+
+def _find_group_metric(group_id, configuration=None, key=None):
     Metric = load_model("monitoring", "Metric")
     lookup = {
         "content_type_id": get_device_group_content_type().pk,
@@ -93,18 +100,22 @@ def get_group_metric(metric):
     content_object = metric.content_object
     if not isinstance(content_object, Device) or not content_object.group_id:
         return None
+    lookup = _get_group_metric
+    if transaction.get_connection(metric._state.db).in_atomic_block:
+        lookup = _find_group_metric
     if metric.configuration:
-        return _get_group_metric(
-            content_object.group_id, configuration=metric.configuration
-        )
-    return _get_group_metric(content_object.group_id, key=metric.key)
+        return lookup(content_object.group_id, configuration=metric.configuration)
+    return lookup(content_object.group_id, key=metric.key)
 
 
-def invalidate_group_metric_cache(group_id, configuration=None, key=None):
-    if configuration:
-        _get_group_metric.invalidate(group_id, configuration=configuration)
-    else:
-        _get_group_metric.invalidate(group_id, key=key)
+def invalidate_group_metric_cache(
+    group_id, configuration=None, key=None, *, using=None
+):
+    lookup = {"configuration": configuration} if configuration else {"key": key}
+    transaction.on_commit(
+        partial(_get_group_metric.invalidate, group_id, **lookup),
+        using=using,
+    )
 
 
 def get_group_alert_settings(alert_settings):
