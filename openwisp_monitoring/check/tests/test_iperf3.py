@@ -1,11 +1,15 @@
+import socket
 from json import loads
-from unittest.mock import call, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.test import TransactionTestCase, tag
 from swapper import load_model
 
+from openwisp_controller.connection.connectors.exceptions import CommandTimeoutException
 from openwisp_controller.connection.connectors.ssh import Ssh
 from openwisp_controller.connection.settings import CONNECTORS, UPDATE_STRATEGIES
 from openwisp_controller.connection.tests.utils import CreateConnectionsMixin, SshServer
@@ -94,6 +98,7 @@ class TestIperf3(
                     "iperf3 -c iperf3.openwisptestserver.com -p 5201 -t 10 --connect-timeout 1000 "
                     "-b 0 -l 128K -w 0 -P 1  -J"
                 ),
+                timeout=30,
                 raise_unexpected_exit=False,
             ),
             call(
@@ -101,6 +106,7 @@ class TestIperf3(
                     "iperf3 -c iperf3.openwisptestserver.com -p 5201 -t 10 --connect-timeout 1000 "
                     "-b 30M -l 0 -w 0 -P 1  -u -J"
                 ),
+                timeout=30,
                 raise_unexpected_exit=False,
             ),
         ]
@@ -142,6 +148,7 @@ class TestIperf3(
                     f'--username "{username}" --rsa-public-key-path {rsa_key_path} --connect-timeout 1000 '
                     f"-b 0 -l 128K -w 0 -P 1  -J"
                 ),
+                timeout=30,
                 raise_unexpected_exit=False,
             ),
             call(
@@ -151,6 +158,7 @@ class TestIperf3(
                     f"-b 30M -l 0 -w 0 -P 1  -u -J "
                     f"&& rm -f {rsa_key_path}"
                 ),
+                timeout=30,
                 raise_unexpected_exit=False,
             ),
         ]
@@ -241,6 +249,7 @@ class TestIperf3(
                     f'--username "{username}" --rsa-public-key-path {rsa_key_path} --connect-timeout 1000 '
                     f"-b {tcp_bitrate} -l {tcp_len} -w {window} -P {parallel} --reverse -J"
                 ),
+                timeout=36,
                 raise_unexpected_exit=False,
             ),
             call(
@@ -250,6 +259,7 @@ class TestIperf3(
                     f"-b {udp_bitrate} -l {udp_len} -w {window} -P {parallel} --reverse -u -J "
                     f"&& rm -f {rsa_key_path}"
                 ),
+                timeout=36,
                 raise_unexpected_exit=False,
             ),
         ]
@@ -281,6 +291,7 @@ class TestIperf3(
                     "iperf3 -c iperf3.openwisptestserver.com -p 9201 -k 1M --connect-timeout 2000 "
                     "-b 10M -l 512K -w 0 -P 1 --bidir -J"
                 ),
+                timeout=240,
                 raise_unexpected_exit=False,
             ),
             call(
@@ -288,6 +299,7 @@ class TestIperf3(
                     "iperf3 -c iperf3.openwisptestserver.com -p 9201 -k 1M --connect-timeout 2000 "
                     "-b 50M -l 256K -w 0 -P 1 --bidir -u -J"
                 ),
+                timeout=240,
                 raise_unexpected_exit=False,
             ),
         ]
@@ -711,6 +723,7 @@ class TestIperf3(
                     f"iperf3 -c {self._IPERF3_TEST_MULTIPLE_SERVERS[0]} -p 5201 -t 10 --connect-timeout 1000 "
                     "-b 0 -l 128K -w 0 -P 1  -J"
                 ),
+                timeout=30,
                 raise_unexpected_exit=False,
             ),
             call(
@@ -718,6 +731,7 @@ class TestIperf3(
                     f"iperf3 -c {self._IPERF3_TEST_MULTIPLE_SERVERS[0]} -p 5201 -t 10 --connect-timeout 1000 "
                     "-b 30M -l 0 -w 0 -P 1  -u -J"
                 ),
+                timeout=30,
                 raise_unexpected_exit=False,
             ),
         ]
@@ -727,6 +741,7 @@ class TestIperf3(
                     f"iperf3 -c {self._IPERF3_TEST_MULTIPLE_SERVERS[1]} -p 5201 -t 10 --connect-timeout 1000 "
                     "-b 0 -l 128K -w 0 -P 1  -J"
                 ),
+                timeout=30,
                 raise_unexpected_exit=False,
             ),
             call(
@@ -734,6 +749,7 @@ class TestIperf3(
                     f"iperf3 -c {self._IPERF3_TEST_MULTIPLE_SERVERS[1]} -p 5201 -t 10 --connect-timeout 1000 "
                     "-b 30M -l 0 -w 0 -P 1  -u -J"
                 ),
+                timeout=30,
                 raise_unexpected_exit=False,
             ),
         ]
@@ -822,3 +838,450 @@ class TestIperf3(
                 mock_exec_command.assert_has_calls(
                     self._EXPECTED_COMMAND_CALLS_SERVER_1
                 )
+
+    def test_iperf3_command_timeout_calculation(self):
+        check = Check.objects.get(check_type=self._IPERF3, object_id=self.device.id)
+
+        with self.subTest("default time uses minimum 30s timeout"):
+            check.params = {}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            self.assertEqual(check.check_instance._get_command_timeout(10), 30)
+
+        with self.subTest("custom time scales beyond minimum timeout"):
+            check.params = {}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            self.assertEqual(check.check_instance._get_command_timeout(20), 36)
+
+        with self.subTest("connect_timeout scales command timeout and rounds up"):
+            check.params = {"client_options": {"connect_timeout": 10500}}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            self.assertEqual(check.check_instance._get_command_timeout(10), 36)
+
+        with self.subTest("bytes option uses 40% of lock expire with headroom"):
+            check.params = {"client_options": {"bytes": "50M"}}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            self.assertEqual(check.check_instance._get_command_timeout(10), 240)
+
+        with self.subTest("blockcount option uses 40% of lock expire with headroom"):
+            check.params = {"client_options": {"blockcount": "100K"}}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            self.assertEqual(check.check_instance._get_command_timeout(10), 240)
+
+        with self.subTest("bytes and blockcount ignore large time option"):
+            for client_options in (
+                {"bytes": "50M", "time": 1800},
+                {"blockcount": "100K", "time": 1800},
+            ):
+                check.params = {"client_options": client_options}
+                check.save()
+                check = Check.objects.get(pk=check.pk)
+                self.assertEqual(check.check_instance._get_command_timeout(1800), 240)
+
+        with self.subTest("custom lock expire scales timeout with headroom"):
+            check.params = {"client_options": {"bytes": "50M"}}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 120):
+                self.assertEqual(check.check_instance._get_command_timeout(10), 48)
+            with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 30):
+                self.assertEqual(check.check_instance._get_command_timeout(10), 12)
+            with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 1):
+                self.assertEqual(check.check_instance._get_command_timeout(10), 1)
+            check.params = {}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            with patch.object(app_settings, "IPERF3_CHECK_LOCK_EXPIRE", 60):
+                self.assertEqual(check.check_instance._get_command_timeout(10), 26)
+                check.full_clean()
+
+        with self.subTest(
+            "time 250 with default lock expire returns 266 without warning"
+        ):
+            check.params = {}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            with patch.object(iperf3_logger, "warning") as mock_warn:
+                self.assertEqual(check.check_instance._get_command_timeout(250), 266)
+            mock_warn.assert_not_called()
+
+        with self.subTest("combined timeout meeting or exceeding lock expire warns"):
+            for client_options, time_value, expected in (
+                ({}, 300, 316),
+                ({"connect_timeout": 300000}, 10, 325),
+            ):
+                check.params = {"client_options": client_options}
+                check.save()
+                check = Check.objects.get(pk=check.pk)
+                with patch.object(iperf3_logger, "warning") as mock_warn:
+                    self.assertEqual(
+                        check.check_instance._get_command_timeout(time_value),
+                        expected,
+                    )
+                mock_warn.assert_called_once()
+                message = mock_warn.call_args[0][0]
+                self.assertIn("client_options.time", message)
+                self.assertIn("client_options.connect_timeout", message)
+                self.assertIn("OPENWISP_MONITORING_IPERF3_CHECK_LOCK_EXPIRE", message)
+
+        with self.subTest("org bytes config overrides check time option"):
+            check.params = {"client_options": {"time": 1800}}
+            check.save()
+            check = Check.objects.get(pk=check.pk)
+            bytes_config = {
+                self.org_id: {
+                    "host": self._IPERF3_TEST_SERVER,
+                    "client_options": {"bytes": "50M"},
+                }
+            }
+            with patch.object(app_settings, "IPERF3_CHECK_CONFIG", bytes_config):
+                self.assertEqual(check.check_instance._get_command_timeout(1800), 240)
+
+    @patch.object(Ssh, "exec_command")
+    @patch.object(iperf3_logger, "warning")
+    def test_iperf3_check_exec_command_errors(self, mock_warn, mock_exec_command):
+        org = self.device.organization
+        lock_key = f"ow_monitoring_{org}_iperf3_check_{self._IPERF3_TEST_SERVER[0]}"
+        self.addCleanup(cache.delete, lock_key)
+        check = Check.objects.get(check_type=self._IPERF3, object_id=self.device.id)
+
+        with self.subTest(
+            "TCP command timeout skips UDP, disconnects, and releases lock"
+        ):
+            mock_exec_command.side_effect = CommandTimeoutException(
+                "Command timed out after 30.0 seconds."
+            )
+            with patch.object(
+                DeviceConnection,
+                "disconnect",
+                autospec=True,
+                side_effect=DeviceConnection.disconnect,
+            ) as mock_disconnect:
+                result = check.perform_check(store=True)
+            self.assertIsNone(result)
+            self.assertEqual(mock_exec_command.call_count, 1)
+            self.assertEqual(mock_disconnect.call_count, 1)
+            self.assertIsNone(cache.get(lock_key))
+            self.assertEqual(self.metrics_qs.count(), 0)
+            mock_warn.assert_called_once_with(
+                f'Iperf3 check failed for "{self.device}", error - Command timed out after 30.0 seconds.'
+            )
+        mock_warn.reset_mock()
+        mock_exec_command.reset_mock()
+
+        with self.subTest(
+            "UDP command timeout disconnects, skips storing, and releases lock"
+        ):
+            mock_exec_command.side_effect = [
+                (RESULT_TCP, 0),
+                CommandTimeoutException("Command timed out after 30.0 seconds."),
+            ]
+            with patch.object(
+                DeviceConnection,
+                "disconnect",
+                autospec=True,
+                side_effect=DeviceConnection.disconnect,
+            ) as mock_disconnect:
+                result = check.perform_check(store=True)
+            self.assertIsNone(result)
+            self.assertEqual(mock_exec_command.call_count, 2)
+            self.assertEqual(mock_disconnect.call_count, 1)
+            self.assertIsNone(cache.get(lock_key))
+            self.assertEqual(self.metrics_qs.count(), 0)
+            mock_warn.assert_called_once_with(
+                f'Iperf3 check failed for "{self.device}", error - Command timed out after 30.0 seconds.'
+            )
+        mock_warn.reset_mock()
+        mock_exec_command.reset_mock()
+
+        for error in (
+            TimeoutError("timed out"),
+            socket.timeout(),
+            EOFError("EOF"),
+            RuntimeError("Channel closed."),
+        ):
+            with self.subTest(f"exec_command {type(error).__name__} handled cleanly"):
+                mock_exec_command.side_effect = error
+                with patch.object(
+                    DeviceConnection,
+                    "disconnect",
+                    autospec=True,
+                    side_effect=DeviceConnection.disconnect,
+                ) as mock_disconnect:
+                    result = check.perform_check(store=True)
+                self.assertIsNone(result)
+                self.assertEqual(mock_exec_command.call_count, 1)
+                self.assertEqual(mock_disconnect.call_count, 1)
+                self.assertIsNone(cache.get(lock_key))
+                expected_error = str(error) or type(error).__name__
+                mock_warn.assert_called_once_with(
+                    f'Iperf3 check failed for "{self.device}", error - {expected_error}'
+                )
+            mock_warn.reset_mock()
+            mock_exec_command.reset_mock()
+
+        with self.subTest("exit code 127 disconnects and releases lock"):
+            mock_exec_command.side_effect = [("ash: iperf3: not found", 127)]
+            with patch.object(
+                DeviceConnection,
+                "disconnect",
+                autospec=True,
+                side_effect=DeviceConnection.disconnect,
+            ) as mock_disconnect:
+                result = check.perform_check(store=True)
+            self.assertIsNone(result)
+            self.assertEqual(mock_exec_command.call_count, 1)
+            self.assertEqual(mock_disconnect.call_count, 1)
+            self.assertIsNone(cache.get(lock_key))
+            mock_warn.assert_called_once_with(
+                f'Iperf3 is not installed on the "{self.device}", error - ash: iperf3: not found'
+            )
+        mock_warn.reset_mock()
+        mock_exec_command.reset_mock()
+
+        with self.subTest(
+            "disconnect failure in finally logs warning without crashing"
+        ):
+            mock_exec_command.side_effect = CommandTimeoutException("timed out")
+            with patch.object(
+                DeviceConnection,
+                "disconnect",
+                side_effect=OSError("broken pipe"),
+            ) as mock_disconnect:
+                result = check.perform_check(store=True)
+            self.assertIsNone(result)
+            self.assertEqual(mock_disconnect.call_count, 1)
+            self.assertIsNone(cache.get(lock_key))
+            self.assertEqual(mock_warn.call_count, 2)
+            mock_warn.assert_has_calls(
+                [
+                    call(f'Iperf3 check failed for "{self.device}", error - timed out'),
+                    call(
+                        f'Failed to close DeviceConnection for "{self.device}", error - broken pipe'
+                    ),
+                ]
+            )
+
+    @patch.object(Ssh, "exec_command")
+    def test_iperf3_check_soft_time_limit_and_lock_ownership(self, mock_exec_command):
+        org = self.device.organization
+        lock_key = f"ow_monitoring_{org}_iperf3_check_{self._IPERF3_TEST_SERVER[0]}"
+        self.addCleanup(cache.delete, lock_key)
+        check = Check.objects.get(check_type=self._IPERF3, object_id=self.device.id)
+        original_disconnect = DeviceConnection.disconnect
+
+        with self.subTest(
+            "SoftTimeLimitExceeded propagates after disconnect and unlock"
+        ):
+            cache.delete(lock_key)
+            mock_exec_command.side_effect = SoftTimeLimitExceeded()
+            with patch.object(
+                DeviceConnection,
+                "disconnect",
+                autospec=True,
+                side_effect=original_disconnect,
+            ) as mock_disconnect:
+                with self.assertRaises(SoftTimeLimitExceeded):
+                    check.perform_check(store=True)
+            self.assertEqual(mock_exec_command.call_count, 1)
+            self.assertEqual(mock_disconnect.call_count, 1)
+            self.assertIsNone(cache.get(lock_key))
+        mock_exec_command.reset_mock(side_effect=True)
+
+        with self.subTest(
+            "SoftTimeLimitExceeded during disconnect skips storing and releases lock"
+        ):
+            cache.delete(lock_key)
+            mock_exec_command.side_effect = [(RESULT_TCP, 0), (RESULT_UDP, 0)]
+
+            def _disconnect_timeout(conn):
+                original_disconnect(conn)
+                raise SoftTimeLimitExceeded()
+
+            with patch.object(
+                DeviceConnection,
+                "disconnect",
+                autospec=True,
+                side_effect=_disconnect_timeout,
+            ) as mock_disconnect:
+                with patch.object(
+                    Iperf3, "timed_store", autospec=True
+                ) as mock_timed_store:
+                    with self.assertRaises(SoftTimeLimitExceeded):
+                        check.perform_check()
+            self.assertEqual(mock_exec_command.call_count, 2)
+            self.assertEqual(mock_disconnect.call_count, 1)
+            mock_timed_store.assert_not_called()
+            self.assertEqual(self.metrics_qs.count(), 0)
+            self.assertIsNone(cache.get(lock_key))
+        mock_exec_command.reset_mock(side_effect=True)
+
+        with self.subTest("expired lock overwritten by another check is not deleted"):
+            cache.delete(lock_key)
+            responses = iter([(RESULT_TCP, 0), (RESULT_UDP, 0)])
+
+            def _overwrite_lock(*args, **kwargs):
+                cache.set(lock_key, "other-device:token")
+                return next(responses)
+
+            mock_exec_command.side_effect = _overwrite_lock
+            result = check.perform_check()
+            self.assertEqual(result["iperf3_result"], 1)
+            self.assertEqual(cache.get(lock_key), "other-device:token")
+            cache.delete(lock_key)
+
+        with self.subTest("atomic lock release deletes only matching owner"):
+            cache.delete(lock_key)
+            acquired, encoded_value = Iperf3._acquire_server_lock(
+                lock_key, "device-a:token-1", timeout=60
+            )
+            self.assertTrue(acquired)
+            wrong_encoded_value = (
+                cache.client.encode("device-b:token-2")
+                if encoded_value is not None
+                else None
+            )
+            Iperf3._release_server_lock(
+                lock_key, "device-b:token-2", wrong_encoded_value
+            )
+            self.assertEqual(cache.get(lock_key), "device-a:token-1")
+            Iperf3._release_server_lock(lock_key, "device-a:token-1", encoded_value)
+            self.assertIsNone(cache.get(lock_key))
+
+        with self.subTest("non-deterministic encode still releases matching lock"):
+            cache.delete(lock_key)
+            if hasattr(cache, "client") and hasattr(cache.client, "encode"):
+                original_encode = cache.client.encode
+                with patch.object(
+                    cache.client,
+                    "encode",
+                    side_effect=[original_encode("v1"), original_encode("v2")],
+                ) as mock_encode:
+                    acquired, encoded_value = Iperf3._acquire_server_lock(
+                        lock_key, "device-a:token-1", timeout=60
+                    )
+                    self.assertTrue(acquired)
+                    self.assertIsNotNone(encoded_value)
+                    Iperf3._release_server_lock(
+                        lock_key, "device-a:token-1", encoded_value
+                    )
+                self.assertEqual(mock_encode.call_count, 1)
+                self.assertIsNone(cache.get(lock_key))
+
+        with self.subTest("ShardClient NotImplementedError falls back to cache API"):
+            cache.delete(lock_key)
+            shard_client = SimpleNamespace(
+                get_client=Mock(side_effect=NotImplementedError),
+                make_key=lambda key: key,
+                encode=lambda value: value.encode(),
+            )
+            with patch.object(
+                Iperf3, "_get_django_redis_client", return_value=shard_client
+            ):
+                acquired, encoded_value = Iperf3._acquire_server_lock(
+                    lock_key, "device-a:token-1", timeout=60
+                )
+                self.assertTrue(acquired)
+                self.assertIsNone(encoded_value)
+                Iperf3._release_server_lock(lock_key, "device-a:token-1", encoded_value)
+                self.assertIsNone(cache.get(lock_key))
+                cache.set(lock_key, "device-a:token-1")
+                Iperf3._release_server_lock(
+                    lock_key, "device-a:token-1", b"stale-bytes"
+                )
+            self.assertIsNone(cache.get(lock_key))
+
+        with self.subTest("SoftTimeLimitExceeded during redis eval propagates"):
+            cache.delete(lock_key)
+            mock_exec_command.side_effect = [(RESULT_TCP, 0), (RESULT_UDP, 0)]
+            if hasattr(cache, "client") and hasattr(cache.client, "get_client"):
+                redis_client = cache.client.get_client(write=True)
+                with patch.object(
+                    redis_client, "eval", side_effect=SoftTimeLimitExceeded()
+                ):
+                    with self.assertRaises(SoftTimeLimitExceeded):
+                        check.perform_check()
+            else:
+                fake_redis = Mock()
+                fake_redis.eval.side_effect = SoftTimeLimitExceeded()
+                fake_client = SimpleNamespace(
+                    get_client=Mock(return_value=fake_redis),
+                    make_key=lambda key: key,
+                    encode=lambda value: value.encode(),
+                )
+                with patch.object(
+                    Iperf3, "_get_django_redis_client", return_value=fake_client
+                ):
+                    with self.assertRaises(SoftTimeLimitExceeded):
+                        Iperf3._release_server_lock(
+                            lock_key, "device-a:token-1", b"tok"
+                        )
+            cache.delete(lock_key)
+
+        with self.subTest("redis eval error during lock release logs warning"):
+            cache.delete(lock_key)
+            mock_exec_command.side_effect = [(RESULT_TCP, 0), (RESULT_UDP, 0)]
+            if hasattr(cache, "client") and hasattr(cache.client, "get_client"):
+                redis_client = cache.client.get_client(write=True)
+                with patch.object(iperf3_logger, "warning") as mock_warn:
+                    with patch.object(
+                        redis_client, "eval", side_effect=RuntimeError("ACL denied")
+                    ):
+                        result = check.perform_check()
+            else:
+                fake_redis = Mock()
+                fake_redis.eval.side_effect = RuntimeError("ACL denied")
+                fake_client = SimpleNamespace(
+                    get_client=Mock(return_value=fake_redis),
+                    make_key=lambda key: key,
+                    encode=lambda value: value.encode(),
+                )
+                with patch.object(iperf3_logger, "warning") as mock_warn:
+                    with patch.object(
+                        Iperf3, "_get_django_redis_client", return_value=fake_client
+                    ):
+                        cache.set(lock_key, "device-a:token-1")
+                        Iperf3._release_server_lock(
+                            lock_key, "device-a:token-1", b"tok"
+                        )
+                result = {"iperf3_result": 1}
+            self.assertEqual(result["iperf3_result"], 1)
+            mock_warn.assert_called_once_with(
+                f'Failed to release iperf3 server lock "{lock_key}", error - ACL denied'
+            )
+            cache.delete(lock_key)
+
+        with self.subTest("redis set error respects cache IGNORE_EXCEPTIONS"):
+            fake_redis = Mock()
+            fake_redis.set.side_effect = RuntimeError("redis down")
+            fake_client = SimpleNamespace(
+                get_client=Mock(return_value=fake_redis),
+                make_key=lambda key: key,
+                encode=lambda value: value.encode(),
+            )
+            cache_backend = cache._connections[cache._alias]
+            with patch.object(
+                Iperf3, "_get_django_redis_client", return_value=fake_client
+            ):
+                with patch.object(iperf3_logger, "warning") as mock_warn:
+                    with patch.object(
+                        cache_backend, "_ignore_exceptions", True, create=True
+                    ):
+                        result = Iperf3._acquire_server_lock(
+                            lock_key, "device-a:token-1", timeout=60
+                        )
+                self.assertEqual(result, (False, None))
+                mock_warn.assert_called_once_with(
+                    f'Failed to acquire iperf3 server lock "{lock_key}", error - redis down'
+                )
+                with patch.object(
+                    cache_backend, "_ignore_exceptions", False, create=True
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "redis down"):
+                        Iperf3._acquire_server_lock(
+                            lock_key, "device-a:token-1", timeout=60
+                        )
