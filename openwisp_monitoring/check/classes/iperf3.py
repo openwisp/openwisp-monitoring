@@ -287,6 +287,14 @@ class Iperf3(BaseCheck):
                 raise
             except NotImplementedError:
                 pass
+            except Exception as e:
+                if getattr(cache, "_ignore_exceptions", False):
+                    logger.warning(
+                        f'Failed to acquire iperf3 server lock "{server_lock_key}", '
+                        f"error - {str(e) or type(e).__name__}"
+                    )
+                    return False, None
+                raise
         return bool(cache.add(server_lock_key, lock_value, timeout=timeout)), None
 
     @staticmethod

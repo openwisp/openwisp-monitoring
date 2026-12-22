@@ -1254,3 +1254,34 @@ class TestIperf3(
                 f'Failed to release iperf3 server lock "{lock_key}", error - ACL denied'
             )
             cache.delete(lock_key)
+
+        with self.subTest("redis set error respects cache IGNORE_EXCEPTIONS"):
+            fake_redis = Mock()
+            fake_redis.set.side_effect = RuntimeError("redis down")
+            fake_client = SimpleNamespace(
+                get_client=Mock(return_value=fake_redis),
+                make_key=lambda key: key,
+                encode=lambda value: value.encode(),
+            )
+            cache_backend = cache._connections[cache._alias]
+            with patch.object(
+                Iperf3, "_get_django_redis_client", return_value=fake_client
+            ):
+                with patch.object(iperf3_logger, "warning") as mock_warn:
+                    with patch.object(
+                        cache_backend, "_ignore_exceptions", True, create=True
+                    ):
+                        result = Iperf3._acquire_server_lock(
+                            lock_key, "device-a:token-1", timeout=60
+                        )
+                self.assertEqual(result, (False, None))
+                mock_warn.assert_called_once_with(
+                    f'Failed to acquire iperf3 server lock "{lock_key}", error - redis down'
+                )
+                with patch.object(
+                    cache_backend, "_ignore_exceptions", False, create=True
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "redis down"):
+                        Iperf3._acquire_server_lock(
+                            lock_key, "device-a:token-1", timeout=60
+                        )

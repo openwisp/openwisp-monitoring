@@ -994,6 +994,8 @@ time. By default, it is set to **600 seconds (10 mins)**. When ``bytes``
 or ``blockcount`` end conditions are used in ``client_options``, each SSH
 command uses 40% of this value (minimum 1 second), leaving 20% headroom
 for connection setup, storage, and cleanup. For time-based checks, each
-SSH command uses ``time + connect_timeout + 15s`` buffer (with a minimum
-of up to 30 seconds), and a warning is logged if the combined TCP and UDP
-timeout meets or exceeds this value.
+SSH command uses ``ceil(time + connect_timeout / 1000 + 15)`` (with
+``connect_timeout`` in milliseconds, ``time`` and the 15s buffer in
+seconds, rounded up, with a minimum of up to 30 seconds), and a warning
+is logged if the combined TCP and UDP timeout meets or exceeds this
+value.
