@@ -835,7 +835,7 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
             content_object=device, name="disk", configuration="disk"
         )
         self._create_chart(metric=metric, test_data=False, configuration="disk")
-        metric.write(20.0, check=False)
+        self._write_metric(metric, 20.0, check=False)
         config = {
             "type": "line",
             "title": "Legacy chart",
