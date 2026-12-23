@@ -1,4 +1,6 @@
+import logging
 from collections import OrderedDict
+from collections.abc import Mapping
 from copy import deepcopy
 
 from django.core.exceptions import ImproperlyConfigured
@@ -8,11 +10,13 @@ from openwisp_notifications.types import (
     unregister_notification_type,
 )
 
-from openwisp_monitoring.db import chart_query
+from openwisp_monitoring.db import chart_query, timeseries_db
 from openwisp_monitoring.monitoring.utils import clean_timeseries_data_key
 from openwisp_utils.utils import deep_merge_dicts
 
 from . import settings as app_settings
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_COLORS = [
     "#1f77b4",  # muted blue
@@ -797,6 +801,21 @@ def _validate_chart_configuration(chart_config):
         assert "min" in chart_config["colorscale"]
         assert "label" in chart_config["colorscale"]
         assert "scale" in chart_config["colorscale"]
+    timeseries_db.validate_chart_config(chart_config)
+
+
+def _warn_missing_chart_query(chart_name, chart_config):
+    queries = chart_config.get("query")
+    if (
+        queries
+        and isinstance(queries, Mapping)
+        and timeseries_db.backend_name not in queries
+    ):
+        logger.warning(
+            'Chart configuration "%s" has no query for "%s" and will be skipped.',
+            chart_name,
+            timeseries_db.backend_name,
+        )
 
 
 def register_metric_notifications(metric_name, metric_config):
@@ -874,6 +893,11 @@ def register_metric(metric_name, metric_config):
     DEFAULT_METRICS.update({metric_name: metric_config})
     _register_metric_configuration_choice(metric_name, metric_config)
     register_metric_notifications(metric_name, metric_config)
+    for chart_name, chart_config in metric_config.get("charts", {}).items():
+        effective_chart = deep_merge_dicts(
+            chart_config, app_settings.ADDITIONAL_CHARTS.get(chart_name, {})
+        )
+        _warn_missing_chart_query(chart_name, effective_chart)
 
 
 def unregister_metric(metric_name):
@@ -910,6 +934,11 @@ def get_chart_configuration():
     return charts
 
 
+def warn_missing_chart_queries():
+    for name, chart in get_chart_configuration().items():
+        _warn_missing_chart_query(name, chart)
+
+
 def get_chart_configuration_choices():
     charts = get_chart_configuration()
     choices = []
@@ -932,6 +961,7 @@ def register_chart(chart_name, chart_config):
     _validate_chart_configuration(chart_config)
     DEFAULT_CHARTS.update({chart_name: chart_config})
     _register_chart_configuration_choice(chart_name, chart_config)
+    _warn_missing_chart_query(chart_name, chart_config)
 
 
 def unregister_chart(chart_name):

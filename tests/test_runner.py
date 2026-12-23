@@ -11,20 +11,49 @@ from unittest.mock import patch
 
 
 class TestFullSuite(unittest.TestCase):
-    def test_full_suite_selects_default_sample_and_udp(self):
-        inherited = {"SAMPLE_APP": "1", "TIMESERIES_UDP": "1"}
-        with patch.dict(os.environ, inherited), patch.object(sys, "path", sys.path[:]):
-            runner = runpy.run_path("runtests")
-            with patch("subprocess.run") as run:
-                runner["run_full_suite"]()
-            calls = run.call_args_list
-            self.assertEqual(len(calls), 6)
-            self.assertNotIn("SAMPLE_APP", calls[1].kwargs["env"])
-            self.assertNotIn("TIMESERIES_UDP", calls[1].kwargs["env"])
-            self.assertEqual(calls[2].kwargs["env"]["SAMPLE_APP"], "1")
-            self.assertNotIn("TIMESERIES_UDP", calls[2].kwargs["env"])
-            self.assertEqual(calls[3].kwargs["env"]["TIMESERIES_UDP"], "1")
-            self.assertNotIn("SAMPLE_APP", calls[3].kwargs["env"])
+    def test_full_suite_selects_backend_and_transport(self):
+        cases = (
+            ("influxdb", "0", 5, True),
+            ("influxdb2", "", 5, True),
+            ("elasticsearch", "", 4, False),
+            ("influxdb2", "1", 4, False),
+        )
+        for backend, udp, count, sample in cases:
+            with self.subTest(backend=backend, udp=udp):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "TIMESERIES_BACKEND": backend,
+                        "TIMESERIES_UDP": udp,
+                        "SAMPLE_APP": "1",
+                    },
+                ), patch.object(sys, "path", sys.path[:]):
+                    runner = runpy.run_path("runtests")
+                    with patch("subprocess.run") as run:
+                        runner["run_full_suite"]()
+                calls = run.call_args_list
+                self.assertEqual(len(calls), count)
+                self.assertEqual(calls[1].kwargs["env"]["TIMESERIES_BACKEND"], backend)
+                self.assertNotIn("SAMPLE_APP", calls[1].kwargs["env"])
+                self.assertEqual(
+                    calls[1].kwargs["env"].get("TIMESERIES_UDP"),
+                    "1" if udp == "1" else None,
+                )
+                if sample:
+                    self.assertEqual(calls[2].kwargs["env"]["SAMPLE_APP"], "1")
+
+    def test_full_suite_rejects_invalid_backend_configuration(self):
+        for backend, udp in (("invalid", ""), ("elasticsearch", "1")):
+            with self.subTest(backend=backend, udp=udp):
+                with patch.dict(
+                    os.environ,
+                    {"TIMESERIES_BACKEND": backend, "TIMESERIES_UDP": udp},
+                ), patch.object(sys, "path", sys.path[:]):
+                    runner = runpy.run_path("runtests")
+                    with patch("subprocess.run") as run:
+                        with self.assertRaises(ValueError):
+                            runner["run_full_suite"]()
+                    run.assert_not_called()
 
     def test_full_suite_stops_on_coverage_failure(self):
         with patch.dict(os.environ), patch.object(sys, "path", sys.path[:]):
@@ -52,6 +81,20 @@ class TestFullSuite(unittest.TestCase):
             self.assertNotIn("SAMPLE_APP", os.environ)
             validate.assert_called_once()
             execute.assert_called_once_with(["runtests", "test", label, "--failfast"])
+
+    def test_focused_tests_use_timeseries_backend(self):
+        label = "openwisp_monitoring.db.backends.influxdb2.tests"
+        with patch.dict(os.environ, {"TIMESERIES_BACKEND": "influxdb2"}), patch.object(
+            sys, "path", sys.path[:]
+        ), patch.object(sys, "argv", ["runtests", label]):
+            with patch("django.setup"), patch(
+                "openwisp_utils.test.runner.validate_test_labels"
+            ), patch("django.core.management.execute_from_command_line") as execute:
+                with self.assertRaises(SystemExit) as result:
+                    runpy.run_path("runtests", run_name="__main__")
+            self.assertEqual(result.exception.code, 0)
+            self.assertEqual(os.environ["TIMESERIES_BACKEND"], "influxdb2")
+            execute.assert_called_once_with(["runtests", "test", label])
 
     def test_suite_rejects_unsupported_options(self):
         with patch.dict(os.environ), patch.object(
@@ -103,6 +146,30 @@ class TestFullSuite(unittest.TestCase):
                 "test_runner.py",
             ],
         )
+
+    def test_full_entrypoint_rejects_invalid_configuration_before_runner_tests(self):
+        cases = (
+            (
+                {"TIMESERIES_BACKEND": "invalid", "TIMESERIES_UDP": ""},
+                "Unsupported TIMESERIES_BACKEND: invalid",
+            ),
+            (
+                {"TIMESERIES_BACKEND": "elasticsearch", "TIMESERIES_UDP": "1"},
+                "Elasticsearch does not support UDP writes.",
+            ),
+        )
+        for environment, expected_error in cases:
+            with self.subTest(environment=environment):
+                with patch.dict(os.environ, environment), patch.object(
+                    sys, "path", sys.path[:]
+                ), patch.object(sys, "argv", ["runtests"]):
+                    with patch("subprocess.run") as run:
+                        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                            with self.assertRaises(SystemExit) as result:
+                                runpy.run_path("runtests", run_name="__main__")
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn(expected_error, stderr.getvalue())
+                run.assert_not_called()
 
     def test_focused_runner_tests_do_not_run_full_suite(self):
         with patch.object(sys, "argv", ["runtests", "tests/test_runner.py"]):

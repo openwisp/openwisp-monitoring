@@ -432,6 +432,7 @@ class TestModels(TestMonitoringMixin, TestCase):
                 current=False,
             )
 
+    @tag("flaky_with_udp_writes")
     @freeze_time(start_time)
     def test_metric_post_write_signal(self):
         om = self._create_object_metric()
@@ -448,6 +449,10 @@ class TestModels(TestMonitoringMixin, TestCase):
                 current=True,
             )
 
+    @freeze_time(start_time)
+    def test_metric_post_write_signal_not_emitted(self):
+        om = self._create_object_metric()
+        time = timezone.now()
         with self.subTest("historical data"):
             with catch_signal(post_metric_write) as handler:
                 om.write(3, time=time - timedelta(minutes=6))

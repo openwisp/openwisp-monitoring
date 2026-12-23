@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   test:
-    name: Python==${{ matrix.python-version }} | ${{ matrix.django-version }}
+    name: "${{ matrix.tsdb }}${{ matrix.udp && ' UDP' || '' }} | Python==${{ matrix.python-version }} | ${{ matrix.django-version }}"
     runs-on: ubuntu-24.04
     env:
       AI_REVIEW_BROWSERS: firefox
@@ -45,6 +45,10 @@ jobs:
           - django~=5.2.0
           - django~=6.0.0
           - django~=6.1.0
+        tsdb:
+          - influxdb
+        udp:
+          - false
         exclude:
           - python-version: "3.11"
             django-version: django~=6.0.0
@@ -57,7 +61,21 @@ jobs:
         include:
           - python-version: "3.13"
             django-version: django~=6.1.0
-            review_default: true # Used by on-demand AI reviews
+            review_default: true
+          - python-version: "3.13"
+            django-version: django~=5.2.0
+            tsdb: influxdb2
+          - python-version: "3.13"
+            django-version: django~=5.2.0
+            tsdb: elasticsearch
+          - python-version: "3.13"
+            django-version: django~=5.2.0
+            tsdb: influxdb
+            udp: true
+          - python-version: "3.13"
+            django-version: django~=5.2.0
+            tsdb: influxdb2
+            udp: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,15 +126,53 @@ jobs:
         env:
           DJANGO_VERSION: ${{ matrix.django-version }}
         run: ./install-ci-deps.sh
-      - name: Start InfluxDB
+
+      - name: Start Timeseries DB
         if: ${{ !cancelled() && steps.deps.conclusion == 'success' }}
-        run: docker compose up -d influxdb
+        env:
+          TIMESERIES_BACKEND: ${{ matrix.tsdb }}
+          UDP: ${{ matrix.udp }}
+        run: |
+          services=("$TIMESERIES_BACKEND")
+          if [ "$UDP" = "true" ] && [ "$TIMESERIES_BACKEND" = "influxdb2" ]; then
+            services+=(telegraf)
+          fi
+          docker compose up -d "${services[@]}"
+
+          if [ "$TIMESERIES_BACKEND" = "influxdb2" ]; then
+            url="http://localhost:8087/health"
+          elif [ "$TIMESERIES_BACKEND" = "elasticsearch" ]; then
+            url="http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=2s&filter_path=status"
+          else
+            url="http://localhost:8086/query?q=SHOW%20DATABASES"
+          fi
+
+          for attempt in $(seq 1 30); do
+            if response=$(curl -fsS "$url" 2>/dev/null); then
+              if [ "$TIMESERIES_BACKEND" != "elasticsearch" ] || \
+                printf "%s" "$response" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"(yellow|green)"'; then
+                exit 0
+              fi
+            fi
+            sleep 2
+          done
+
+          echo "Timeseries DB did not become ready at $url"
+          docker compose logs "${services[@]}"
+          exit 1
+
       - name: QA checks
-        run: ./run-qa-checks
+        run: |
+          ./run-qa-checks
+        env:
+          TIMESERIES_BACKEND: ${{ matrix.tsdb }}
+
       - name: Tests
         if: ${{ !cancelled() && steps.deps.conclusion == 'success' }}
         run: ./runtests
         env:
+          TIMESERIES_BACKEND: ${{ matrix.tsdb }}
+          TIMESERIES_UDP: ${{ matrix.udp && '1' || '' }}
           SELENIUM_HEADLESS: 1
           GECKO_LOG: 1
       - name: Show gecko web driver log on failures
@@ -129,7 +185,7 @@ jobs:
         with:
           parallel: true
           format: cobertura
-          flag-name: python-${{ matrix.python-version }}-${{ matrix.django-version }}
+          flag-name: ${{ matrix.tsdb }}${{ matrix.udp && '-udp' || '' }}-python-${{ matrix.python-version }}-${{ matrix.django-version }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           fail-on-error: false
 
