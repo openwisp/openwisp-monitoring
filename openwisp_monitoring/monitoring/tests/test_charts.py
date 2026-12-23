@@ -1,10 +1,10 @@
 import json
 from datetime import date, timedelta
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured, ValidationError
-from django.test import TestCase, tag
+from django.test import SimpleTestCase, TestCase, tag
 from django.utils.timezone import now
 from swapper import load_model
 
@@ -21,6 +21,38 @@ from ..configuration import (
 from . import TestMonitoringMixin, charts
 
 Chart = load_model("monitoring", "Chart")
+
+
+class TestChartRounding(SimpleTestCase):
+    def test_round_small_values(self):
+        self.assertEqual(Chart._round(0.000046102, 2), 0.000046)
+        self.assertEqual(Chart._round(0.000072614, 2), 0.000073)
+        self.assertEqual(Chart._round(0.00611111, 2), 0.0061)
+        self.assertEqual(Chart._round(0, 2), 0)
+
+    @patch("openwisp_monitoring.monitoring.base.models.timeseries_db")
+    @patch.object(Chart, "top_fields", new_callable=PropertyMock, return_value=None)
+    @patch.object(Chart, "query", new_callable=PropertyMock, return_value="query")
+    @patch.object(Chart, "get_query")
+    def test_read_keeps_small_values(
+        self, mocked_get_query, mocked_query, mocked_top_fields, mocked_timeseries_db
+    ):
+        mocked_timeseries_db.client_error = Exception
+        mocked_timeseries_db.validate_query.return_value = True
+        mocked_get_query.side_effect = lambda summary=False, **kwargs: (
+            "summary_query" if summary else "data_query"
+        )
+        mocked_timeseries_db.get_list_query.side_effect = [
+            [
+                {"time": 0, "value": 0.000046102},
+                {"time": 3600, "value": 0.000041328},
+            ],
+            [{"time": 0, "value": 0.000072614}],
+        ]
+        chart = Chart()
+        data = chart.read()
+        self.assertEqual(data["traces"], [("value", [0.000046, 0.000041])])
+        self.assertEqual(data["summary"], {"value": 0.000073})
 
 
 class TestCharts(TestMonitoringMixin, TestCase):

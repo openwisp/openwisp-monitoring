@@ -844,9 +844,12 @@ class AbstractChart(TimeStampedEditableModel):
     @staticmethod
     def _round(value, decimal_places):
         """Rounds value when necessary."""
+        if value == 0:
+            return value
         control = 1.0 / 10**decimal_places
-        if value < control:
+        while abs(value) < control and decimal_places < 12:
             decimal_places += 2
+            control = 1.0 / 10**decimal_places
         return round(value, decimal_places)
 
 
