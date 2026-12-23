@@ -3,12 +3,15 @@ from unittest.mock import patch
 
 from django.test import TestCase, tag
 from django.urls import reverse
+from drf_yasg import openapi
+from drf_yasg.generators import OpenAPISchemaGenerator
 from swapper import load_model
 
 from openwisp_controller.config.tests.utils import CreateConfigTemplateMixin
 from openwisp_controller.geo.tests.utils import TestGeoMixin
 from openwisp_utils.tests import AssertNumQueriesSubTestMixin
 
+from ..api.urls import urlpatterns
 from ..configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
 from . import TestMonitoringMixin
 
@@ -37,6 +40,26 @@ class TestDashboardTimeseriesView(
     floorplan_model = FloorPlan
     org2_id = str(uuid.uuid4())
     org3_id = str(uuid.uuid4())
+
+    def test_dashboard_query_parameters(self):
+        schema = OpenAPISchemaGenerator(
+            info=openapi.Info(title="Monitoring", default_version="v1"),
+            patterns=urlpatterns,
+        ).get_schema(public=True)
+        operation = schema.paths["/dashboard/"]["get"]
+        self.assertEqual(
+            {p.name for p in operation.parameters if p.in_ == "query"},
+            {
+                "organization_slug",
+                "location_id",
+                "floorplan_id",
+                "time",
+                "start",
+                "end",
+                "timezone",
+                "csv",
+            },
+        )
 
     def _test_response_data(self, response):
         self.assertIn("x", response.data)

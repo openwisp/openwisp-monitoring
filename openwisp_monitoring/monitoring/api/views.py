@@ -1,5 +1,7 @@
 from cache_memoize import cache_memoize
 from django.db.models import Q
+from drf_yasg import openapi
+from drf_yasg.utils import swagger_auto_schema
 from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
@@ -181,6 +183,32 @@ class DashboardTimeseriesView(ProtectedAPIMixin, MonitoringApiViewMixin, APIView
             return []
         return orgs
 
+    @swagger_auto_schema(
+        manual_parameters=[
+            openapi.Parameter(
+                name, openapi.IN_QUERY, description=help_text, type=openapi.TYPE_STRING
+            )
+            for name, help_text in (
+                ("organization_slug", "Comma-separated organization slugs."),
+                ("location_id", "Comma-separated location IDs."),
+                ("floorplan_id", "Comma-separated floor plan IDs."),
+                (
+                    "time",
+                    f"Number of days followed by d, e.g. 3d. Default: {Chart.DEFAULT_TIME}.",
+                ),
+                (
+                    "start",
+                    "Start of a custom range (YYYY-MM-DD HH:MM:SS). Use with end.",
+                ),
+                (
+                    "end",
+                    "End of the range (YYYY-MM-DD HH:MM:SS), up to 365 days after start.",
+                ),
+                ("timezone", "Time zone for the chart, e.g. Europe/Rome."),
+                ("csv", "Any non-empty value downloads the chart data as CSV."),
+            )
+        ]
+    )
     def get(self, request, *args, **kwargs):
         response = super().get(request, *args, **kwargs)
         if not request.GET.get("csv"):
