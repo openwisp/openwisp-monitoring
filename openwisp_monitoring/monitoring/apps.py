@@ -8,7 +8,11 @@ from swapper import get_model_name, load_model
 
 from openwisp_utils.admin_theme.menu import register_menu_group
 
-from .configuration import get_metric_configuration, register_metric_notifications
+from .configuration import (
+    get_metric_configuration,
+    register_metric_notifications,
+    warn_missing_chart_queries,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +40,7 @@ class MonitoringConfig(AppConfig):
             dispatch_uid="monitoring_post_migrate_sync_timeseries",
         )
         setattr(settings, "OPENWISP_ADMIN_SHOW_USERLINKS_BLOCK", True)
+        warn_missing_chart_queries()
         metrics = get_metric_configuration()
         for metric_name, metric_config in metrics.items():
             register_metric_notifications(metric_name, metric_config)

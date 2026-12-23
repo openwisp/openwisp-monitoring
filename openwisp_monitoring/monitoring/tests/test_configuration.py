@@ -4,6 +4,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.test import TestCase
 from django.utils.translation import gettext_lazy as _
 
+from ...db import timeseries_db
 from .. import settings as app_settings
 from ..configuration import (
     DEFAULT_METRICS,
@@ -39,6 +40,28 @@ class TestConfiguration(TestMonitoringMixin, TestCase):
                 }
             },
         }
+
+    @patch("openwisp_monitoring.monitoring.configuration.logger.warning")
+    def test_registered_metric_warns_about_missing_backend_chart_query(self, warning):
+        for has_override in (False, True):
+            with self.subTest(has_override=has_override):
+                warning.reset_mock()
+                metric = self._get_new_metric()
+                metric["charts"]["histogram"]["query"] = {"other_backend": "query"}
+                override = {}
+                if has_override:
+                    override = {
+                        "histogram": {"query": {timeseries_db.backend_name: "query"}}
+                    }
+                with patch.object(app_settings, "ADDITIONAL_CHARTS", override):
+                    register_metric("histogram", metric)
+                    try:
+                        if has_override:
+                            warning.assert_not_called()
+                        else:
+                            warning.assert_called_once()
+                    finally:
+                        unregister_metric("histogram")
 
     def test_register_invalid_metric_config(self):
         with self.subTest("Test Invalid Metric name"):

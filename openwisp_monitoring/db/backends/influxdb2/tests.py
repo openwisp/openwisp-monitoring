@@ -2,6 +2,7 @@
 InfluxDB 2.x Database Client Tests
 """
 
+import json
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from celery.exceptions import Retry
 from django.conf import settings
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
@@ -16,6 +18,7 @@ from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.test import TestCase, TransactionTestCase, tag
 from django.utils.timezone import now
 from freezegun import freeze_time
+from influxdb_client.rest import ApiException
 from swapper import load_model
 
 from openwisp_monitoring.check import settings as check_settings
@@ -453,6 +456,120 @@ class TestInfluxDb2Client(RequireTimeseriesBackendMixin, TestCase):
         self.assertEqual(len(records), 2)
         self.assertEqual(records[0]["fields"]["field1"], 10)
         self.assertEqual(records[1]["fields"]["field1"], 20)
+
+    @patch.object(DatabaseClient, "ensure_synced_for_write")
+    @patch("openwisp_monitoring.db.backends.influxdb2.client.logger.warning")
+    @patch.object(DatabaseClient, "_write_api")
+    def test_rejected_batch_retries_points_individually(
+        self, mock_write_api, warning, _mock_sync
+    ):
+        error = ApiException(status=400)
+        error.body = json.dumps(
+            {"message": "unable to parse 'disk value=bad': invalid number"}
+        )
+        mock_write_api.write.side_effect = [error, None, error]
+        self.timeseries_db.batch_write(
+            [
+                {"name": "cpu", "values": {"value": 98.0}},
+                {"name": "disk", "values": {"value": "invalid"}},
+            ]
+        )
+        warning.assert_called_once()
+        self.assertEqual(mock_write_api.write.call_count, 3)
+        records = [
+            call.kwargs["record"] for call in mock_write_api.write.call_args_list
+        ]
+        self.assertEqual(records[1]["measurement"], "cpu")
+        self.assertEqual(records[2]["measurement"], "disk")
+
+    @patch.object(DatabaseClient, "ensure_synced_for_write")
+    @patch("openwisp_monitoring.db.backends.influxdb2.client.logger.warning")
+    @patch.object(DatabaseClient, "_write_api")
+    def test_rejected_batch_retries_if_an_individual_write_fails_temporarily(
+        self, mock_write_api, warning, _mock_sync
+    ):
+        error = ApiException(status=400)
+        error.body = json.dumps(
+            {"message": "unable to parse 'disk value=bad': invalid number"}
+        )
+        mock_write_api.write.side_effect = [error, ApiException(status=503)]
+        with self.assertRaises(TimeseriesWriteException):
+            self.timeseries_db.batch_write(
+                [
+                    {"name": "cpu", "values": {"value": 98.0}},
+                    {"name": "disk", "values": {"value": "invalid"}},
+                ]
+            )
+        warning.assert_called_once()
+        self.assertEqual(mock_write_api.write.call_count, 2)
+
+    @patch.object(DatabaseClient, "ensure_synced_for_write")
+    @patch("openwisp_monitoring.db.backends.influxdb2.client.logger.warning")
+    @patch.object(DatabaseClient, "_write_api")
+    def test_write_retries_connection_and_service_errors(
+        self, mock_write_api, warning, _mock_sync
+    ):
+        for status in (401, 403, 429, 500, 503):
+            with self.subTest(status=status):
+                warning.reset_mock()
+                mock_write_api.write.side_effect = ApiException(status=status)
+                with self.assertRaises(TimeseriesWriteException):
+                    self.timeseries_db.write("cpu", {"value": 98.0})
+                warning.assert_called_once()
+
+    @patch.object(DatabaseClient, "ensure_synced_for_write")
+    @patch("openwisp_monitoring.db.backends.influxdb2.client.logger.warning")
+    @patch.object(DatabaseClient, "_write_api")
+    def test_batch_write_retries_request_level_bad_request(
+        self, mock_write_api, warning, _mock_sync
+    ):
+        bodies = (
+            '{"code":"invalid","message":"invalid precision"}',
+            '{"code":"invalid","message":"Please provide either orgID or org"}',
+            '{"code":"invalid","message":"unable to parse organization identifier"}',
+            None,
+            "invalid json",
+            '{"message": null}',
+            "[]",
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                warning.reset_mock()
+                mock_write_api.write.reset_mock()
+                error = ApiException(status=400)
+                error.body = body
+                mock_write_api.write.side_effect = error
+                with self.assertRaises(TimeseriesWriteException) as caught:
+                    self.timeseries_db.batch_write(
+                        [
+                            {"name": "cpu", "values": {"value": 98.0}},
+                            {"name": "disk", "values": {"value": 50.0}},
+                        ]
+                    )
+                self.assertIs(caught.exception.__cause__, error)
+                mock_write_api.write.assert_called_once()
+                warning.assert_called_once()
+
+    @patch.object(DatabaseClient, "ensure_synced_for_write")
+    @patch("openwisp_monitoring.db.backends.influxdb2.client.logger.warning")
+    @patch.object(DatabaseClient, "_write_api")
+    def test_partial_bad_request_does_not_retry_accepted_points(
+        self, mock_write_api, warning, _mock_sync
+    ):
+        error = ApiException(status=400)
+        error.body = (
+            '{"code":"invalid","message":"partial write error '
+            '(1 accepted): 1 point rejected"}'
+        )
+        mock_write_api.write.side_effect = error
+        self.timeseries_db.batch_write(
+            [
+                {"name": "cpu", "values": {"value": 98.0}},
+                {"name": "disk", "values": {"value": "invalid"}},
+            ]
+        )
+        mock_write_api.write.assert_called_once()
+        warning.assert_called_once()
 
     @patch.object(DatabaseClient, "_write_api")
     def test_batch_write_groups_by_retention_policy_bucket(self, mock_write_api):
@@ -956,6 +1073,18 @@ class TestInfluxDb2Client(RequireTimeseriesBackendMixin, TestCase):
         self.assertEqual(stop.tzinfo, timezone.utc)
         self.assertEqual(window, 600)
         self.assertEqual(window_timezone, timezone.utc)
+
+    @freeze_time("2024-03-25T13:00:00Z")
+    def test_access_tech_window_range_without_stop_uses_current_time(self):
+        query = (
+            'r._field == "access_tech" '
+            '|> range(start: time(v: "2024-03-25T12:00:00")) '
+            "|> window(every: 10m)"
+        )
+        start, stop, window, _ = self.timeseries_db._get_access_tech_window_range(query)
+        self.assertEqual(start, datetime(2024, 3, 25, 12, tzinfo=timezone.utc))
+        self.assertEqual(stop, datetime(2024, 3, 25, 13, tzinfo=timezone.utc))
+        self.assertEqual(window, 600)
 
     def test_backfill_access_tech_windows_uses_query_timezone(self):
         query = (
@@ -2246,6 +2375,86 @@ class TestInfluxDb2ClientIntegration(
         values = self._read_metric(metric, limit=2, order="time")
         self.assertEqual([point["value"] for point in values], [11, 22])
 
+    @patch.object(Metric, "_notify_users")
+    @patch("openwisp_monitoring.db.backends.influxdb2.client.logger.warning")
+    def test_rejected_batch_point_does_not_block_other_metric_alerts(
+        self, warning, notify
+    ):
+        cpu = self._create_general_metric(name="batch-cpu")
+        disk = self._create_general_metric(name="batch-disk")
+        self._create_alert_settings(
+            metric=cpu, custom_operator=">", custom_threshold=90, custom_tolerance=0
+        )
+        disk.write(20.0, check=False)
+        Metric.batch_write(
+            [
+                (cpu, {"value": 98.0}),
+                (disk, {"value": 100, "check": False}),
+            ]
+        )
+        warning.assert_called_once()
+        notify.assert_called_once()
+        cpu.refresh_from_db()
+        self.assertFalse(cpu.is_healthy)
+        self.assertEqual(self._read_metric(cpu)[0][cpu.field_name], 98.0)
+        self.assertEqual(self._read_metric(disk)[0][disk.field_name], 20.0)
+
+    @patch("openwisp_monitoring.db.backends.influxdb2.client.logger.warning")
+    def test_malformed_batch_point_does_not_discard_valid_point(self, warning):
+        cpu = self._create_general_metric(name="valid-cpu")
+        timeseries_db.batch_write(
+            [
+                {"name": cpu.key, "values": {cpu.field_name: 98.0}, "tags": cpu.tags},
+                {"name": "invalid-integer", "values": {"value": 2**63}},
+            ]
+        )
+        warning.assert_called_once()
+        error = warning.call_args.args[1]
+        self.assertEqual(error.status, 400)
+        self.assertIn("unable to parse", error.body)
+        self.assertEqual(self._read_metric(cpu)[0][cpu.field_name], 98.0)
+        self.assertEqual(timeseries_db.read("invalid-integer", "value", {}), [])
+
+    @patch.object(monitoring_tasks.timeseries_batch_write, "retry", side_effect=Retry())
+    @patch.object(Metric, "_notify_users")
+    @patch("openwisp_monitoring.db.backends.influxdb2.client.logger.warning")
+    def test_request_level_bad_request_retries_task(self, warning, notify, retry):
+        cpu = self._create_general_metric(name="request-error-cpu")
+        self._create_alert_settings(
+            metric=cpu, custom_operator=">", custom_threshold=90, custom_tolerance=0
+        )
+        service = timeseries_db._write_api._write_service
+        post_write = service.post_write
+
+        def invalid_precision(*args, **kwargs):
+            kwargs["precision"] = "invalid"
+            return post_write(*args, **kwargs)
+
+        data = [
+            {
+                "name": cpu.key,
+                "values": {cpu.field_name: 98.0},
+                "tags": cpu.tags,
+                "metric": cpu.pk,
+                "check_threshold_kwargs": {"value": 98.0},
+            }
+        ]
+        with patch.object(service, "post_write", side_effect=invalid_precision) as post:
+            with self.assertRaises(Retry):
+                monitoring_tasks.timeseries_batch_write.run(data)
+        post.assert_called_once()
+        retry.assert_called_once()
+        error = retry.call_args.kwargs["exc"]
+        self.assertIsInstance(error, TimeseriesWriteException)
+        self.assertEqual(error.__cause__.status, 400)
+        self.assertIn("invalid precision", error.__cause__.body)
+        warning.assert_called_once()
+        self.assertIn("invalid precision", warning.call_args.args[0])
+        cpu.refresh_from_db()
+        self.assertTrue(cpu.is_healthy)
+        notify.assert_not_called()
+        self.assertEqual(self._read_metric(cpu), [])
+
     @patch.object(monitoring_settings, "TOLERANCE_INTERVAL", 300)
     def test_alert_tolerance_uses_read_contract(self):
         self._create_admin()
@@ -2480,6 +2689,58 @@ class TestInfluxDb2ClientIntegration(
         non_null_values = [value for value in data["traces"][0][1] if value is not None]
         self.assertEqual(non_null_values, [4, 4])
         self.assertGreaterEqual(len(data["x"]), 6, data)
+
+    def test_access_tech_chart_aligns_with_other_charts(self):
+        access = self._create_object_metric(
+            name="access technology",
+            key="signal",
+            field_name="access_tech",
+            configuration="access_tech",
+            extra_tags={"ifname": "wwan0"},
+        )
+        disk = self._create_object_metric(
+            name="disk", configuration="disk", content_object=access.content_object
+        )
+        end = now().replace(second=0, microsecond=0)
+        end -= timedelta(minutes=end.minute % 10 + 10)
+        for hours in (20, 10, 1):
+            timestamp = end - timedelta(hours=hours)
+            access.write(4, time=timestamp, check=False)
+            disk.write(20.0, time=timestamp, check=False)
+        access_chart = self._create_chart(
+            metric=access, test_data=False, configuration="access_tech"
+        )
+        disk_chart = self._create_chart(
+            metric=disk, test_data=False, configuration="disk"
+        )
+        cases = (
+            {},
+            {
+                "start_date": (end - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+                "end_date": end.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+        )
+        with freeze_time(now()):
+            for dates in cases:
+                with self.subTest(dates=dates):
+                    access_data = self._read_chart(
+                        access_chart, time="1d", timezone="UTC", **dates
+                    )
+                    disk_data = self._read_chart(
+                        disk_chart, time="1d", timezone="UTC", **dates
+                    )
+                    self.assertEqual(access_data["x"], disk_data["x"])
+                    self.assertEqual(
+                        len(access_data["traces"][0][1]), len(disk_data["x"])
+                    )
+                    self.assertEqual(
+                        [
+                            value
+                            for value in access_data["traces"][0][1]
+                            if value is not None
+                        ],
+                        [4, 4, 4],
+                    )
 
     def test_ping_uptime_chart_zoom_range_uses_request_timezone(self):
         metric = self._create_object_metric(name="ping", configuration="ping")

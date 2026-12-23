@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 import socket
@@ -17,6 +18,7 @@ from influxdb_client import InfluxDBClient
 from influxdb_client.client.exceptions import InfluxDBError
 from influxdb_client.client.write_api import SYNCHRONOUS
 from influxdb_client.domain import BucketRetentionRules
+from influxdb_client.rest import ApiException
 
 from openwisp_monitoring.utils import retry
 
@@ -623,6 +625,22 @@ class DatabaseClient(BaseTimeseriesClient):
         message = str(exception).lower()
         return "retention policy" in message and "dropped" in message
 
+    @staticmethod
+    def _is_rejected_point(exception):
+        if not isinstance(exception, ApiException):
+            return False
+        if exception.status == 422:
+            return True
+        if exception.status != 400:
+            return False
+        try:
+            message = json.loads(exception.body)["message"]
+        except (TypeError, ValueError, KeyError):
+            return False
+        return isinstance(message, str) and message.lower().startswith(
+            ("unable to parse '", "partial write:", "partial write error")
+        )
+
     def _get_udp_port(self, retention_policy=None):
         """Telegraf UDP routing needs listener ports to choose the bucket."""
         if not retention_policy or retention_policy == "autogen":
@@ -644,8 +662,11 @@ class DatabaseClient(BaseTimeseriesClient):
                 exception,
             )
             return
+        if self._is_rejected_point(exception):
+            logger.warning("Ignoring rejected InfluxDB2 point: %s", exception)
+            return
         logger.warning(f"Error writing to InfluxDB2: {exception}")
-        raise TimeseriesWriteException
+        raise TimeseriesWriteException from exception
 
     def _write(self, bucket, points, retention_policy=None):
         """Write over UDP when payload size allows, otherwise use HTTP."""
@@ -664,6 +685,16 @@ class DatabaseClient(BaseTimeseriesClient):
                 )
             self._write_udp(payload, retention_policy=retention_policy)
         except Exception as exception:
+            if (
+                self._is_rejected_point(exception)
+                and isinstance(points, list)
+                and len(points) > 1
+                and "partial write" not in str(exception).lower()
+                and not self._is_retention_policy_violation(exception)
+            ):
+                for point in points:
+                    self._write(bucket, point, retention_policy=retention_policy)
+                return
             self._handle_write_exception(exception)
 
     def validate_query(self, query: str) -> bool:
@@ -1048,24 +1079,29 @@ class DatabaseClient(BaseTimeseriesClient):
         if 'r._field == "access_tech"' not in query or "|> window(every:" not in query:
             return None
         range_match = re.search(
-            r'range\(start: time\(v: "([^"]+)"\), stop: time\(v: "([^"]+)"\)\)',
+            r'range\(start: time\(v: "([^"]+)"\)'
+            r'(?:, stop: time\(v: "([^"]+)"\))?\)',
             query,
         )
         window_match = re.search(r"\|> window\(every: ([^,\)]+)", query)
         if not range_match or not window_match:
             return None
         start, _ = self._parse_flux_time(range_match.group(1))
-        stop, _ = self._parse_flux_time(range_match.group(2))
+        stop = now()
+        if range_match.group(2):
+            stop, _ = self._parse_flux_time(range_match.group(2))
         try:
             window_seconds = self._duration_to_seconds(window_match.group(1))
         except ValueError:
             return None
-        if not start or not stop or stop <= start or window_seconds <= 0:
+        if not start or not stop or window_seconds <= 0:
             return None
         if start.tzinfo is None:
             start = start.replace(tzinfo=timezone.utc)
         if stop.tzinfo is None:
             stop = stop.replace(tzinfo=timezone.utc)
+        if stop <= start:
+            return None
         timezone_match = re.search(r'timezone\.location\(name:\s*"([^"]+)"\)', query)
         window_timezone = timezone.utc
         if timezone_match:
@@ -1102,7 +1138,7 @@ class DatabaseClient(BaseTimeseriesClient):
                 .astimezone(timezone.utc)
                 .timestamp()
             )
-            if current >= int(stop.timestamp()):
+            if current >= stop.timestamp():
                 break
             points_by_time.setdefault(current, {"time": current, "access_tech": None})
             current_local += timedelta(seconds=window_seconds)

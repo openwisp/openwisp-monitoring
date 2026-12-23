@@ -934,7 +934,27 @@ class DatabaseClient(BaseTimeseriesClient):
             "indexed_fields": self._build_indexed_fields(values),
         }
 
-    def _handle_write_exception(self, exception) -> None:
+    @staticmethod
+    def _is_rejected_document(status, error):
+        return (
+            status in (400, 422)
+            and isinstance(error, Mapping)
+            and error.get("type")
+            in ("document_parsing_exception", "mapper_parsing_exception")
+        )
+
+    def _handle_write_exception(self, exception, *, document=False) -> None:
+        if (
+            document
+            and isinstance(exception, ApiError)
+            and isinstance(exception.body, Mapping)
+        ):
+            error = exception.body.get("error")
+            if self._is_rejected_document(exception.status_code, error):
+                logger.warning(
+                    "Ignoring rejected Elasticsearch document: %s", error["type"]
+                )
+                return
         logger.warning("Error writing to Elasticsearch: %s", exception)
         raise TimeseriesWriteException from exception
 
@@ -954,7 +974,7 @@ class DatabaseClient(BaseTimeseriesClient):
         except ConflictError:
             return
         except Exception as exception:
-            self._handle_write_exception(exception)
+            self._handle_write_exception(exception, document=True)
 
     def batch_write(self, metric_data: Sequence[BatchWritePayload]) -> None:
         self.ensure_synced_for_write()
@@ -982,14 +1002,29 @@ class DatabaseClient(BaseTimeseriesClient):
         if not actions:
             return
         try:
-            bulk(
+            _, errors = bulk(
                 self.db,
                 actions,
                 refresh=self.refresh,
                 ignore_status=(409,),
+                raise_on_error=False,
             )
         except Exception as exception:
             self._handle_write_exception(exception)
+            return
+        for item in errors:
+            result = next(iter(item.values()))
+            status = result.get("status")
+            error = result.get("error")
+            if status == 409:
+                continue
+            if self._is_rejected_document(status, error):
+                logger.warning(
+                    "Ignoring rejected Elasticsearch document: %s", error["type"]
+                )
+                continue
+            logger.warning("Error writing to Elasticsearch: status %s", status)
+            raise TimeseriesWriteException(f"Elasticsearch bulk write failed: {status}")
 
     def _empty_search_response(self) -> dict[str, Any]:
         return {"hits": {"total": {"value": 0}, "hits": []}}
@@ -1505,9 +1540,10 @@ class DatabaseClient(BaseTimeseriesClient):
             time_filter["gte"] = self._get_timestamp(
                 params["time"], timezone_name=timezone_name
             )
-        if end_date and params.get("end_date"):
+        end = params.get("end_date") if end_date else None
+        if time_filter or end:
             time_filter["lte"] = self._get_timestamp(
-                params["end_date"], timezone_name=timezone_name
+                end or now(), timezone_name=timezone_name
             )
         if time_filter:
             filters.append({"range": {"@timestamp": time_filter}})

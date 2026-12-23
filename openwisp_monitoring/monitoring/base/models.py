@@ -616,7 +616,13 @@ class AbstractChart(TimeStampedEditableModel):
     def query(self):
         query = self.config_dict["query"]
         if query:
-            return query[timeseries_db.backend_name]
+            try:
+                return query[timeseries_db.backend_name]
+            except KeyError as error:
+                raise InvalidChartConfigException(
+                    f'Chart configuration "{self.configuration}" has no query '
+                    f'for "{timeseries_db.backend_name}"'
+                ) from error
         return self._default_query
 
     @property

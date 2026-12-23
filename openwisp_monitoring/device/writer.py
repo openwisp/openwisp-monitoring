@@ -309,7 +309,7 @@ class DeviceDataWriter(object):
         try:
             value = 100 * used_bytes / size_bytes
         except ZeroDivisionError:
-            value = 100
+            value = 100.0
         self._append_metric_data(metric, value, current, time=time)
 
     def _write_memory(

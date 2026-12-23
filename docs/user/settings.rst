@@ -69,6 +69,15 @@ Alternative ``influxdb2`` backend configuration:
         },
     }
 
+.. note::
+
+    InfluxDB 2 can omit historical values from a Flux query when the same
+    measurement and field have integer values in one shard and floating
+    point values in another. Casting values in the query does not recover
+    points omitted by the database. Keep the type of each field consistent
+    when writing or importing data. Existing mixed-type history requires a
+    data migration to a consistent type for reliable chart results.
+
 Alternative ``elasticsearch`` backend configuration:
 
 .. code-block:: python
@@ -636,13 +645,49 @@ follows:
             "query": {
                 "influxdb": (
                     "SELECT MEAN(total) AS total, MEAN(free) AS free, "
-                    "MEAN(buffered) AS buffered FROM {key} WHERE time >= '{time}' AND "
+                    "MEAN(buffered) AS buffered FROM {key} WHERE time >= '{time}' {end_date} AND "
                     "content_type = '{content_type}' AND object_id = '{object_id}' "
                     "GROUP BY time(1d)"
-                )
+                ),
+                "influxdb2": (
+                    'import "date"\n{timezone_import}from(bucket: "{bucket}")'
+                    " |> range(start: {time_start}{end_range})"
+                    ' |> filter(fn: (r) => r._measurement == "{key}")'
+                    "{content_type_filter}{object_id_filter}"
+                    " |> filter(fn: (r) => r._field =~ /^(total|free|buffered)$/)"
+                    ' |> group(columns: ["_field"])'
+                    " |> aggregateWindow(every: {window}, fn: mean, "
+                    'timeSrc: "_start"{window_timezone})'
+                    " |> map(fn: (r) => ({{r with _time: date.truncate("
+                    "t: r._time, unit: {window}{window_timezone})}}))"
+                ),
+                "elasticsearch": {
+                    "__openwisp_query_type": "chart",
+                    "aggregate": True,
+                    "metrics": [
+                        {"name": "total", "field": "total", "agg": "avg"},
+                        {"name": "free", "field": "free", "agg": "avg"},
+                        {"name": "buffered", "field": "buffered", "agg": "avg"},
+                    ],
+                },
+            },
+            "summary_query": {
+                "influxdb2": (
+                    'from(bucket: "{bucket}")'
+                    " |> range(start: {time_start}{end_range})"
+                    ' |> filter(fn: (r) => r._measurement == "{key}")'
+                    "{content_type_filter}{object_id_filter}"
+                    " |> filter(fn: (r) => r._field =~ /^(total|free|buffered)$/)"
+                    ' |> group(columns: ["_field"]) |> mean()'
+                ),
             },
         }
     }
+
+Supply a query for each backend that may be used by your installation.
+Charts without a query for the active backend are skipped and a warning is
+logged. InfluxDB 2 windowed queries also require a ``summary_query`` for
+the full time range.
 
 In case you just want to change the colors used in a chart here's how to
 do it:

@@ -1,6 +1,8 @@
+import csv
 import json
 from copy import deepcopy
 from datetime import datetime, timedelta
+from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -11,6 +13,7 @@ from django.core.cache import cache
 from django.test import tag
 from django.urls import reverse
 from django.utils import timezone
+from freezegun import freeze_time
 from rest_framework.authtoken.models import Token
 from swapper import load_model
 
@@ -21,7 +24,8 @@ from openwisp_users.tests.utils import TestMultitenantAdminMixin
 from openwisp_utils.tests import capture_any_output, catch_signal
 
 from ... import settings as monitoring_settings
-from ...monitoring.configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
+from ...db import timeseries_db
+from ...monitoring.configuration import DEFAULT_CHARTS, DEFAULT_DASHBOARD_TRAFFIC_CHART
 from ...monitoring.signals import post_metric_write, pre_metric_write
 from ..api.serializers import WifiSessionSerializer
 from ..signals import device_metrics_received
@@ -583,6 +587,9 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
             self.assertEqual(charts[4]["title"], "Memory Usage")
             self.assertEqual(charts[5]["title"], "CPU Load")
             self.assertEqual(charts[6]["title"], "Disk Usage")
+            self.assertEqual(charts[4]["summary_labels"], ["Average Memory Usage"])
+            self.assertEqual(charts[5]["summary_labels"], ["Average CPU Load"])
+            self.assertEqual(charts[6]["summary_labels"], ["Average Disk Usage"])
 
     def test_get_device_metrics_list_200(self):
         dd1 = self.create_test_data()
@@ -748,6 +755,122 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         self.assertEqual(rows[-3].strip(), "Histogram")
         self.assertEqual(rows[-2].strip().split(","), ["ssh", "100.0"])
         self.assertEqual(rows[-1].strip().split(","), ["http2", "90.0"])
+
+    @tag("flaky_with_udp_writes")
+    def test_sparse_access_tech_csv(self):
+        device = self._create_device(organization=self._create_org())
+        disk = self._create_object_metric(
+            content_object=device, name="disk", configuration="disk"
+        )
+        access = self._create_object_metric(
+            content_object=device,
+            name="access technology",
+            key="signal",
+            field_name="access_tech",
+            configuration="access_tech",
+            extra_tags={"ifname": "wwan0"},
+        )
+        self._create_chart(metric=disk, test_data=False, configuration="disk")
+        self._create_chart(metric=access, test_data=False, configuration="access_tech")
+        end = timezone.now().replace(second=0, microsecond=0)
+        end -= timedelta(minutes=end.minute % 10 + 10)
+        for hours in (20, 10, 1):
+            timestamp = end - timedelta(hours=hours)
+            disk.write(20.0, time=timestamp, check=False)
+            access.write(4, time=timestamp, check=False)
+        cases = (
+            {"time": "1d", "timezone": "UTC"},
+            {
+                "start": (end - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+                "end": end.strftime("%Y-%m-%d %H:%M:%S"),
+                "timezone": "UTC",
+            },
+        )
+        url = self._url(device.pk)
+        with freeze_time(timezone.now()):
+            for params in cases:
+                with self.subTest(params=params):
+                    request_params = {"key": device.key, **params}
+                    response = self.client.get(url, request_params)
+                    self.assertEqual(response.status_code, 200)
+                    x = response.data["x"]
+                    traces = [
+                        trace
+                        for chart in response.data["charts"]
+                        for trace in chart["traces"]
+                    ]
+                    for _, values in traces:
+                        self.assertEqual(len(values), len(x))
+                    self.assertIn("access_tech", [name for name, _ in traces])
+                    access_values = next(
+                        values for name, values in traces if name == "access_tech"
+                    )
+                    self.assertEqual(
+                        len([value for value in access_values if value is not None]), 3
+                    )
+                    csv_response = self.client.get(url, {**request_params, "csv": "1"})
+                    self.assertEqual(csv_response.status_code, 200)
+                    rows = list(csv.reader(StringIO(csv_response.content.decode())))
+                    columns = [
+                        i
+                        for i, header in enumerate(rows[0])
+                        if header.startswith("access_tech -")
+                    ]
+                    self.assertEqual(len(columns), 1)
+                    column = columns[0]
+                    self.assertEqual(
+                        [row[column] for row in rows[1:]],
+                        [
+                            "" if value is None else str(value)
+                            for value in access_values
+                        ],
+                    )
+
+    @patch("openwisp_monitoring.views.logger.exception")
+    def test_chart_missing_backend_query_does_not_hide_other_charts(self, warning):
+        if timeseries_db.backend_name == "influxdb":
+            self.skipTest("This tests charts missing the active new backend query.")
+        device = self._create_device(organization=self._create_org())
+        metric = self._create_object_metric(
+            content_object=device, name="disk", configuration="disk"
+        )
+        self._create_chart(metric=metric, test_data=False, configuration="disk")
+        metric.write(20.0, check=False)
+        config = {
+            "type": "line",
+            "title": "Legacy chart",
+            "description": "Legacy chart",
+            "order": 100,
+            "query": {"influxdb": "SELECT value FROM {key}"},
+        }
+        with patch.dict(DEFAULT_CHARTS, {"legacy_only": config}):
+            Chart.objects.create(metric=metric, configuration="legacy_only")
+            response = self.client.get(self._url(device.pk, device.key))
+            warning.assert_called_once()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [chart["title"] for chart in response.data["charts"]], ["Disk Usage"]
+        )
+
+    @tag("flaky_with_udp_writes")
+    def test_future_metric_does_not_break_device_charts(self):
+        device = self._create_device(organization=self._create_org())
+        metric = self._create_object_metric(
+            content_object=device, name="disk", configuration="disk"
+        )
+        self._create_chart(metric=metric, test_data=False, configuration="disk")
+        metric.write(20.0, time=timezone.now() - timedelta(hours=1), check=False)
+        metric.write(95.0, time=timezone.now() + timedelta(days=3650), check=False)
+        response = self.client.get(
+            self._url(device.pk), {"key": device.key, "time": "1d", "timezone": "UTC"}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertLessEqual(len(response.data["x"]), 146)
+        chart = response.data["charts"][0]
+        self.assertIn(20.0, chart["traces"][0][1])
+        self.assertNotIn(95.0, chart["traces"][0][1])
+        if timeseries_db.backend_name != "influxdb":
+            self.assertEqual(chart["summary"], {"disk_usage": 20.0})
 
     @tag("flaky_with_udp_writes")
     def test_histogram_csv_none_value(self):

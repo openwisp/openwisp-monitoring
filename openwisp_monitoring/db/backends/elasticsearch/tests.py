@@ -1092,6 +1092,7 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
         self, mock_bulk, mock_ensure
     ):
         mock_db = self._mock_db()
+        mock_bulk.return_value = (3, [])
         timestamp = datetime(2024, 3, 25, 12, 0, tzinfo=timezone.utc)
         self.timeseries_db.batch_write(
             [
@@ -1136,6 +1137,7 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
             actions,
             refresh="wait_for",
             ignore_status=(409,),
+            raise_on_error=False,
         )
 
     @patch.object(DatabaseClient, "_ensure_data_stream_resources")
@@ -1145,6 +1147,7 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
         self, mock_bulk, mocked_warning, mock_ensure
     ):
         self._mock_db()
+        mock_bulk.return_value = (2, [])
         self.timeseries_db.batch_write(
             [
                 {"name": "cpu", "values": {"usage": 10}, "database": "other"},
@@ -1163,6 +1166,49 @@ class TestElasticsearchClient(RequireTimeseriesBackendMixin, TestCase):
         with self.assertRaises(TimeseriesWriteException):
             self.timeseries_db.batch_write([{"name": "cpu", "values": {"usage": 10}}])
         mock_bulk.assert_called_once()
+
+    @patch("openwisp_monitoring.db.backends.elasticsearch.client.logger.warning")
+    @patch("openwisp_monitoring.db.backends.elasticsearch.client.bulk")
+    def test_batch_write_retries_non_document_errors(self, mock_bulk, warning):
+        self._mock_db()
+        rejected = {
+            "create": {"status": 400, "error": {"type": "document_parsing_exception"}}
+        }
+        for status in (403, 429, 500, 503):
+            with self.subTest(status=status):
+                warning.reset_mock()
+                mock_bulk.return_value = (
+                    0,
+                    [
+                        rejected,
+                        {"create": {"status": status, "error": {"type": "other"}}},
+                    ],
+                )
+                with self.assertRaises(TimeseriesWriteException):
+                    self.timeseries_db.batch_write(
+                        [{"name": "cpu", "values": {"usage": 10}}]
+                    )
+                warning.assert_called()
+
+    @patch("openwisp_monitoring.db.backends.elasticsearch.client.logger.warning")
+    def test_write_ignores_document_parse_error(self, warning):
+        mock_db = self._mock_db()
+        mock_db.index.side_effect = _api_error(
+            400, {"error": {"type": "document_parsing_exception"}}
+        )
+        self.timeseries_db.write("cpu", {"usage": 10}, timestamp="not-a-date")
+        warning.assert_called_once()
+
+    @patch("openwisp_monitoring.db.backends.elasticsearch.client.logger.warning")
+    @patch("openwisp_monitoring.db.backends.elasticsearch.client.bulk")
+    def test_bulk_request_error_is_retried(self, mock_bulk, warning):
+        self._mock_db()
+        mock_bulk.side_effect = _api_error(
+            400, {"error": {"type": "document_parsing_exception"}}
+        )
+        with self.assertRaises(TimeseriesWriteException):
+            self.timeseries_db.batch_write([{"name": "cpu", "values": {"usage": 10}}])
+        warning.assert_called_once()
 
     @patch("openwisp_monitoring.db.backends.elasticsearch.client.bulk")
     def test_batch_write_ignores_empty_payload(self, mock_bulk):
@@ -2945,6 +2991,66 @@ class TestElasticsearchClientIntegration(
         points = self._read_metric(metric)
         self.assertEqual(len(points), 1)
         self.assertEqual(points[0][metric.field_name], 50)
+
+    @patch.object(Metric, "_notify_users")
+    @patch("openwisp_monitoring.db.backends.elasticsearch.client.logger.warning")
+    def test_rejected_batch_document_does_not_block_other_metric_alerts(
+        self, warning, notify
+    ):
+        cpu = self._create_general_metric(name="batch-cpu")
+        self._create_alert_settings(
+            metric=cpu, custom_operator=">", custom_threshold=90, custom_tolerance=0
+        )
+        data = [
+            {
+                "name": cpu.key,
+                "values": {cpu.field_name: 98.0},
+                "tags": cpu.tags,
+                "metric": cpu.pk,
+                "check_threshold_kwargs": {"value": 98.0},
+            },
+            {
+                "name": "invalid-timestamp",
+                "values": {"value": 1},
+                "timestamp": "not-a-date",
+                "metric": None,
+            },
+        ]
+        monitoring_tasks.timeseries_batch_write.run(data)
+        warning.assert_called()
+        notify.assert_called_once()
+        cpu.refresh_from_db()
+        self.assertFalse(cpu.is_healthy)
+        self.assertEqual(self._read_metric(cpu)[0][cpu.field_name], 98.0)
+
+    @patch("openwisp_monitoring.db.backends.elasticsearch.client.logger.warning")
+    def test_rejected_document_does_not_stop_later_bulk_chunks(self, warning):
+        timestamp = now().replace(microsecond=0)
+        data = [
+            {"name": "bulk-test", "values": {"value": 0}, "timestamp": "not-a-date"}
+        ]
+        data.extend(
+            {
+                "name": "bulk-test",
+                "values": {"value": value},
+                "timestamp": timestamp - timedelta(seconds=value),
+            }
+            for value in range(501)
+        )
+        timeseries_db.batch_write(data)
+        warning.assert_called_once()
+        points = timeseries_db.read("bulk-test", "value", {}, limit=None)
+        self.assertEqual(len(points), 501)
+        self.assertEqual({point["value"] for point in points}, set(range(501)))
+
+    def test_default_chart_excludes_future_points(self):
+        metric = self._create_object_metric(name="disk", configuration="disk")
+        chart = self._create_chart(metric=metric, test_data=False, configuration="disk")
+        metric.write(25.0, time=now() - timedelta(minutes=30), check=False)
+        metric.write(95.0, time=now() + timedelta(days=3650), check=False)
+        data = self._read_chart(chart, time="1d", timezone="UTC")
+        self.assertLessEqual(len(data["x"]), 146)
+        self.assertEqual(data["summary"], {"disk_usage": 25.0})
 
     @patch.dict(
         "openwisp_monitoring.db.backends.elasticsearch.client.TIMESERIES_DB",

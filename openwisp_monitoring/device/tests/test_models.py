@@ -531,6 +531,49 @@ class TestDeviceData(MonitoringTestMixin, DeviceMonitoringTestCase):
         dd.writer.write(data)
         self.assertEqual(dd.data["resources"]["disk"][0]["used_percent"], 100)
 
+    @tag("flaky_with_udp_writes")
+    def test_zero_disk_size_keeps_disk_metric_type(self):
+        dd = self._create_device_data()
+        data = deepcopy(self._sample_data)
+        dd.writer.write(
+            data, time=(now() - timedelta(minutes=1)).strftime("%d-%m-%Y_%H:%M:%S.%f")
+        )
+        data["resources"]["disk"][0].update(
+            {"used_bytes": 0, "available_bytes": 0, "size_bytes": 0}
+        )
+        dd.writer.write(data, time=now().strftime("%d-%m-%Y_%H:%M:%S.%f"))
+        metric = Metric.objects.get(key="disk", object_id=dd.pk)
+        points = self._read_metric(metric, order="time")
+        self.assertEqual(len(points), 2)
+        self.assertEqual(points[-1][metric.field_name], 100.0)
+        self.assertIsInstance(points[-1][metric.field_name], float)
+
+    @tag("flaky_with_udp_writes")
+    def test_zero_disk_size_does_not_block_another_organization(self):
+        first = self._create_device_data(
+            organization=self._create_org(name="First organization", slug="first-org")
+        )
+        second = self._create_device_data(
+            organization=self._create_org(name="Second organization", slug="second-org")
+        )
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertNotEqual(first.organization_id, second.organization_id)
+        zero = deepcopy(self._sample_data)
+        zero["resources"]["disk"][0].update(
+            {"used_bytes": 0, "available_bytes": 0, "size_bytes": 0}
+        )
+        first.writer.write(zero)
+        second.writer.write(deepcopy(self._sample_data))
+        first_metric = Metric.objects.get(key="disk", object_id=first.pk)
+        second_metric = Metric.objects.get(key="disk", object_id=second.pk)
+        first_points = self._read_metric(first_metric)
+        second_points = self._read_metric(second_metric)
+        self.assertEqual(first_points[0][first_metric.field_name], 100.0)
+        self.assertIsInstance(first_points[0][first_metric.field_name], float)
+        self.assertEqual(len(second_points), 1)
+        self.assertGreater(second_points[0][second_metric.field_name], 0)
+
     def test_resources_no_key(self):
         dd = self._create_device_data()
         with self.subTest("Test No Resources"):
