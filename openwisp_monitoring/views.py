@@ -6,6 +6,8 @@ from io import StringIO
 
 from django.conf import settings
 from django.http import HttpResponse
+from django.utils.text import format_lazy
+from django.utils.translation import gettext_lazy as _
 from pytz import timezone
 from pytz import timezone as tz
 from pytz.exceptions import UnknownTimeZoneError
@@ -20,7 +22,9 @@ logger = logging.getLogger(__name__)
 Chart = load_model("monitoring", "Chart")
 
 MAX_RANGE_DAYS = 365
-RANGE_TOO_LARGE = f"The date range shouldn't be greater than {MAX_RANGE_DAYS} days"
+RANGE_TOO_LARGE = format_lazy(
+    _("The date range shouldn't be greater than {days} days"), days=MAX_RANGE_DAYS
+)
 
 
 class MonitoringApiViewMixin:
@@ -76,7 +80,7 @@ class MonitoringApiViewMixin:
             try:
                 days = int(time[:-1])
             except ValueError:
-                raise ValidationError("Time range not supported")
+                raise ValidationError(_("Time range not supported"))
             if days > MAX_RANGE_DAYS:
                 raise ValidationError(RANGE_TOO_LARGE)
         if time not in Chart._get_group_map(time).keys():
