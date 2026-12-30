@@ -65,8 +65,11 @@ django.jQuery(
           startDate: start,
           endDate: end,
           maxDate: moment(),
+          // The end day can be up to 365 days after the start day and is
+          // included until 23:59:59, also across daylight saving changes.
           maxSpan: {
-            days: 365,
+            days: 366,
+            milliseconds: -1,
           },
           locale: {
             applyLabel: gettext("Apply"),
