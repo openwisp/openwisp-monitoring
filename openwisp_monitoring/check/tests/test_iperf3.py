@@ -1,8 +1,12 @@
+import logging
 import socket
+import threading
+import time
 from json import loads
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+import paramiko
 from celery.exceptions import SoftTimeLimitExceeded
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
@@ -1285,3 +1289,152 @@ class TestIperf3(
                         Iperf3._acquire_server_lock(
                             lock_key, "device-a:token-1", timeout=60
                         )
+
+    @patch.object(Iperf3, "_get_command_timeout", return_value=0.1)
+    @patch.object(iperf3_logger, "warning")
+    def test_iperf3_check_stalled_ssh_transport_aborts_within_timeout(
+        self, mock_warn, mock_get_timeout
+    ):
+        class _UnresponsiveTransport:
+            def __init__(self):
+                self.channel = None
+                self.closed = False
+                self.active = True
+                self.logger = logging.getLogger("paramiko.transport")
+
+            def get_log_channel(self):
+                return self.logger.name
+
+            def get_exception(self):
+                return None
+
+            def open_session(
+                self, window_size=None, max_packet_size=None, timeout=None
+            ):
+                self.channel = paramiko.Channel(0)
+                self.channel._set_transport(self)
+                self.channel.remote_chanid = 0
+                self.channel.active = True
+                return self.channel
+
+            def _send_user_message(self, message):
+                pass
+
+            def _unlink_channel(self, chanid):
+                pass
+
+            def is_active(self):
+                return self.active and not self.closed
+
+            def close(self):
+                if self.closed:
+                    return
+                self.closed = True
+                self.active = False
+                if self.channel is not None:
+                    self.channel._unlink()
+
+        org = self.device.organization
+        lock_key = f"ow_monitoring_{org}_iperf3_check_{self._IPERF3_TEST_SERVER[0]}"
+        self.addCleanup(cache.delete, lock_key)
+        check = Check.objects.get(check_type=self._IPERF3, object_id=self.device.id)
+        transport = _UnresponsiveTransport()
+
+        def _fake_connect(ssh_self):
+            ssh_self.shell = paramiko.SSHClient()
+            ssh_self.shell._transport = transport
+
+        safety_timer = threading.Timer(2.0, transport.close)
+        safety_timer.daemon = True
+        safety_timer.start()
+        start = time.monotonic()
+        try:
+            with patch.object(Ssh, "connect", autospec=True, side_effect=_fake_connect):
+                with patch.object(
+                    DeviceConnection,
+                    "disconnect",
+                    autospec=True,
+                    side_effect=DeviceConnection.disconnect,
+                ) as mock_disconnect:
+                    result = check.perform_check(store=True)
+        finally:
+            elapsed = time.monotonic() - start
+            safety_timer.cancel()
+            safety_timer.join(timeout=1)
+        self.assertIsNone(result)
+        self.assertTrue(transport.closed)
+        self.assertEqual(mock_disconnect.call_count, 1)
+        self.assertLess(elapsed, 1.0)
+        self.assertIsNone(cache.get(lock_key))
+        self.assertEqual(self.metrics_qs.count(), 0)
+        mock_warn.assert_called_once_with(
+            f'Iperf3 check failed for "{self.device}", '
+            "error - Command timed out after 0.1 seconds."
+        )
+
+    @patch.object(iperf3_logger, "warning")
+    def test_iperf3_exec_command_watchdog_edge_cases(self, mock_warn):
+        check = Check.objects.get(check_type=self._IPERF3, object_id=self.device.id)
+        iperf3_check = check.check_instance
+
+        with self.subTest("disconnect failure inside watchdog still times out cleanly"):
+            abort_called = threading.Event()
+
+            def _failing_disconnect():
+                abort_called.set()
+                raise OSError("close failed")
+
+            def _wait_for_abort(*args, **kwargs):
+                abort_called.wait(timeout=1)
+                raise RuntimeError("Channel closed.")
+
+            device_connection = SimpleNamespace(
+                connector_instance=SimpleNamespace(exec_command=_wait_for_abort),
+                disconnect=_failing_disconnect,
+            )
+            result = iperf3_check._exec_command(
+                device_connection, "iperf3", timeout=0.05
+            )
+            self.assertTrue(abort_called.is_set())
+            self.assertIsNone(result)
+            mock_warn.assert_has_calls(
+                [
+                    call(
+                        "Failed to abort timed-out iperf3 command for "
+                        f'"{self.device}", error - close failed'
+                    ),
+                    call(
+                        f'Iperf3 check failed for "{self.device}", '
+                        "error - Command timed out after 0.05 seconds."
+                    ),
+                ],
+                any_order=True,
+            )
+            self.assertEqual(mock_warn.call_count, 2)
+        mock_warn.reset_mock()
+
+        with self.subTest(
+            "exec_command returning after watchdog abort still times out"
+        ):
+            abort_called = threading.Event()
+
+            def _disconnect():
+                abort_called.set()
+
+            def _return_after_abort(*args, **kwargs):
+                abort_called.wait(timeout=1)
+                return ("", -1)
+
+            device_connection = SimpleNamespace(
+                connector_instance=SimpleNamespace(exec_command=_return_after_abort),
+                disconnect=_disconnect,
+            )
+            result = iperf3_check._exec_command(
+                device_connection, "iperf3", timeout=0.05
+            )
+            self.assertTrue(abort_called.is_set())
+            self.assertIsNone(result)
+            mock_warn.assert_called_once_with(
+                f'Iperf3 check failed for "{self.device}", '
+                "error - Command timed out after 0.05 seconds."
+            )

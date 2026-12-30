@@ -1,5 +1,6 @@
 import logging
 import math
+import threading
 from functools import reduce
 from json import loads
 from json.decoder import JSONDecodeError
@@ -200,7 +201,6 @@ class Iperf3(BaseCheck):
             )
 
     def check(self, store=True):
-        lock_acquired = False
         org = self.related_object.organization
         self._validate_iperf3_config(org)
         available_iperf3_servers = self._get_param("host", "host.default")
@@ -365,19 +365,56 @@ class Iperf3(BaseCheck):
             )
         return timeout
 
-    def _exec_command(self, device_connection, command, timeout):
+    def _exec_command(self, device_connection, command, timeout, disconnect_cb=None):
         """Execute an SSH command, returning None on connection or timeout errors."""
+        state_lock = threading.Lock()
+        finished = False
+        timed_out = False
+        timeout_error = f"Command timed out after {float(timeout)} seconds."
+
+        def _abort_command():
+            nonlocal timed_out
+            with state_lock:
+                if finished:
+                    return
+                timed_out = True
+            disconnect = disconnect_cb or device_connection.disconnect
+            try:
+                disconnect()
+            except Exception as e:
+                logger.warning(
+                    "Failed to abort timed-out iperf3 command for "
+                    f'"{self.related_object}", error - {str(e) or type(e).__name__}'
+                )
+
+        timer = threading.Timer(timeout, _abort_command)
+        timer.daemon = True
+        timer.start()
         try:
-            return device_connection.connector_instance.exec_command(
+            response = device_connection.connector_instance.exec_command(
                 command, timeout=timeout, raise_unexpected_exit=False
             )
         except SoftTimeLimitExceeded:
             raise
         except Exception as e:
+            with state_lock:
+                error = timeout_error if timed_out else (str(e) or type(e).__name__)
             logger.warning(
-                f'Iperf3 check failed for "{self.related_object}", error - {str(e) or type(e).__name__}'
+                f'Iperf3 check failed for "{self.related_object}", error - {error}'
             )
             return None
+        finally:
+            with state_lock:
+                finished = True
+            timer.cancel()
+            timer.join(timeout=1)
+        if timed_out:
+            logger.warning(
+                f'Iperf3 check failed for "{self.related_object}", '
+                f"error - {timeout_error}"
+            )
+            return None
+        return response
 
     def _run_iperf3_check(self, store, server, time):
         try:
@@ -389,11 +426,27 @@ class Iperf3(BaseCheck):
                 f'Failed to get a working DeviceConnection for "{self.related_object}", iperf3 check skipped!'
             )
             return
+        disconnect_lock = threading.Lock()
+        disconnected = False
+
+        def _disconnect_once():
+            nonlocal disconnected
+            with disconnect_lock:
+                if disconnected:
+                    return
+                disconnected = True
+            device_connection.disconnect()
+
         try:
             timeout = self._get_command_timeout(time)
             command_tcp, command_udp = self._get_check_commands(server)
             # TCP mode
-            response = self._exec_command(device_connection, command_tcp, timeout)
+            response = self._exec_command(
+                device_connection,
+                command_tcp,
+                timeout,
+                disconnect_cb=_disconnect_once,
+            )
             if response is None:
                 return
             result, exit_code = response
@@ -405,14 +458,19 @@ class Iperf3(BaseCheck):
                 return
             result_tcp = self._get_iperf3_result(result, exit_code, mode="TCP")
             # UDP mode
-            response = self._exec_command(device_connection, command_udp, timeout)
+            response = self._exec_command(
+                device_connection,
+                command_udp,
+                timeout,
+                disconnect_cb=_disconnect_once,
+            )
             if response is None:
                 return
             result, exit_code = response
             result_udp = self._get_iperf3_result(result, exit_code, mode="UDP")
         finally:
             try:
-                device_connection.disconnect()
+                _disconnect_once()
             except SoftTimeLimitExceeded:
                 raise
             except Exception as e:
