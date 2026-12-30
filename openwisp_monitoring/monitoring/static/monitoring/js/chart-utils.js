@@ -66,7 +66,7 @@ django.jQuery(
           endDate: end,
           maxDate: moment(),
           maxSpan: {
-            year: 1,
+            days: 365,
           },
           locale: {
             applyLabel: gettext("Apply"),
