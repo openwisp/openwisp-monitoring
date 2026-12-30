@@ -715,10 +715,11 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
                 self.assertIn(
                     "The date range shouldn't be greater than 365 days", r.data
                 )
-        for time in ("abcd", "5000dd"):
+        for time in ("abcd", "5000dd", "0d", "-1d", "-5000d"):
             with self.subTest(time=time):
                 r = self.client.get(f"{url}&time={time}")
                 self.assertEqual(r.status_code, 400)
+                self.assertIn("Time range not supported", r.data)
 
     @tag("flaky_with_udp_writes")
     def test_get_device_metrics_csv(self):

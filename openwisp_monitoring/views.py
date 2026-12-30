@@ -81,6 +81,8 @@ class MonitoringApiViewMixin:
                 days = int(time[:-1])
             except ValueError:
                 raise ValidationError(_("Time range not supported"))
+            if days < 1:
+                raise ValidationError(_("Time range not supported"))
             if days > MAX_RANGE_DAYS:
                 raise ValidationError(RANGE_TOO_LARGE)
         if time not in Chart._get_group_map(time).keys():

@@ -120,8 +120,8 @@ The format used for Device Status is inspired by `NetJSON DeviceMonitoring
       - ``30d``: returns data of the last 30 days
       - ``365d``: returns data of the last 365 days
 
-      The time frame cannot exceed 365 days, otherwise 400 Bad Response
-      will be returned.
+      The time frame must be between 1 and 365 days, otherwise 400 Bad
+      Response will be returned.
 
 - In alternative to ``time`` it is possible to request chart data for a
   custom date range by using the ``start`` and ``end`` parameters, e.g.:

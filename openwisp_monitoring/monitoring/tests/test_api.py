@@ -699,6 +699,12 @@ class TestDashboardTimeseriesView(
                     "The date range shouldn't be greater than 365 days", response.data
                 )
 
+        for time in ("0d", "-1d", "-5000d"):
+            with self.subTest("Test with group time shorter than 1 day", time=time):
+                response = self.client.get(path, {"time": time})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("Time range not supported", response.data)
+
     def test_organizations_list(self):
         path = reverse("monitoring_general:api_dashboard_timeseries")
         Organization.objects.all().delete()
