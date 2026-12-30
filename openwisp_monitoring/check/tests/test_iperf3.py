@@ -1344,27 +1344,50 @@ class TestIperf3(
             ssh_self.shell = paramiko.SSHClient()
             ssh_self.shell._transport = transport
 
-        safety_timer = threading.Timer(2.0, transport.close)
+        safety_fired = False
+
+        def _trigger_safety():
+            nonlocal safety_fired
+            safety_fired = True
+            transport.close()
+
+        safety_timer = threading.Timer(2.0, _trigger_safety)
         safety_timer.daemon = True
-        safety_timer.start()
-        start = time.monotonic()
+        original_exec_command = Ssh.exec_command
+        ssh_elapsed = None
+
+        def _timed_exec_command(ssh_self, *args, **kwargs):
+            nonlocal ssh_elapsed
+            safety_timer.start()
+            start = time.monotonic()
+            try:
+                return original_exec_command(ssh_self, *args, **kwargs)
+            finally:
+                ssh_elapsed = time.monotonic() - start
+                safety_timer.cancel()
+
         try:
-            with patch.object(Ssh, "connect", autospec=True, side_effect=_fake_connect):
-                with patch.object(
-                    DeviceConnection,
-                    "disconnect",
-                    autospec=True,
-                    side_effect=DeviceConnection.disconnect,
-                ) as mock_disconnect:
-                    result = check.perform_check(store=True)
+            with patch.object(
+                Ssh, "connect", autospec=True, side_effect=_fake_connect
+            ), patch.object(
+                Ssh, "exec_command", autospec=True, side_effect=_timed_exec_command
+            ), patch.object(
+                DeviceConnection,
+                "disconnect",
+                autospec=True,
+                side_effect=DeviceConnection.disconnect,
+            ) as mock_disconnect:
+                result = check.perform_check(store=True)
         finally:
-            elapsed = time.monotonic() - start
             safety_timer.cancel()
-            safety_timer.join(timeout=1)
+            if safety_timer.is_alive():
+                safety_timer.join(timeout=1)
         self.assertIsNone(result)
         self.assertTrue(transport.closed)
         self.assertEqual(mock_disconnect.call_count, 1)
-        self.assertLess(elapsed, 1.0)
+        self.assertIsNotNone(ssh_elapsed)
+        self.assertFalse(safety_fired)
+        self.assertLess(ssh_elapsed, 1.0)
         self.assertIsNone(cache.get(lock_key))
         self.assertEqual(self.metrics_qs.count(), 0)
         mock_warn.assert_called_once_with(
