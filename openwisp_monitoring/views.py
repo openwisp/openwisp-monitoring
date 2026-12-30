@@ -86,7 +86,7 @@ class MonitoringApiViewMixin:
             if days > MAX_RANGE_DAYS:
                 raise ValidationError(RANGE_TOO_LARGE)
         if time not in Chart._get_group_map(time).keys():
-            raise ValidationError("Time range not supported")
+            raise ValidationError(_("Time range not supported"))
         charts = self._get_charts(request, *args, **kwargs)
         # prepare response data
         data = self._get_charts_data(charts, time, timezone, start_date, end_date)
