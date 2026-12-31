@@ -1,3 +1,4 @@
+import gzip
 import json
 from copy import deepcopy
 from datetime import datetime, timedelta
@@ -8,7 +9,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
-from django.test import tag
+from django.test import override_settings, tag
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
@@ -468,6 +469,46 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         self.assertEqual(data["traces"][0][1][-1], 3.0)
         # expected upload wlan1
         self.assertEqual(data["traces"][1][1][-1], 1.5)
+
+    @patch("openwisp_monitoring.device.api.views.write_device_metrics.delay")
+    def test_gzip_metrics(self, write):
+        device = self._create_device(organization=self._create_org())
+        url = self._url(device.pk, device.key)
+        data = self._data()
+        body = json.dumps(data).encode()
+        compressed = gzip.compress(body)
+        headers = {"content_type": "application/json", "HTTP_CONTENT_ENCODING": "GZip"}
+
+        with self.subTest("valid payload at limit"), override_settings(
+            DATA_UPLOAD_MAX_MEMORY_SIZE=len(body)
+        ):
+            response = self.client.post(url, compressed, **headers)
+            self.assertEqual(response.status_code, 200)
+            write.assert_called_once()
+            self.assertEqual(write.call_args.args[:2], (str(device.pk), data))
+        write.reset_mock()
+        for case, payload in (
+            ("invalid header", b"invalid"),
+            ("truncated trailer", compressed[:-1]),
+            ("invalid JSON", gzip.compress(b"{")),
+            ("invalid metrics", gzip.compress(b'{"interfaces": []}')),
+            ("oversized", gzip.compress(body + b" ")),
+            ("multiple members over limit", compressed + gzip.compress(b" ")),
+        ):
+            with self.subTest(case), override_settings(
+                DATA_UPLOAD_MAX_MEMORY_SIZE=len(body)
+            ):
+                response = self.client.post(url, payload, **headers)
+                self.assertEqual(response.status_code, 400)
+                write.assert_not_called()
+
+        with self.subTest("device key from another organization"):
+            other = self._create_device(organization=self._create_org(name="other"))
+            response = self.client.post(
+                self._url(device.pk, other.key), compressed, **headers
+            )
+            self.assertEqual(response.status_code, 403)
+            write.assert_not_called()
 
     def test_200_no_date_supplied(self):
         o = self._create_org()

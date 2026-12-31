@@ -1,7 +1,12 @@
+import gzip
 import logging
+import zlib
 from datetime import datetime
+from io import BytesIO
 
 from cache_memoize import cache_memoize
+from django.conf import settings
+from django.conf.global_settings import DATA_UPLOAD_MAX_MEMORY_SIZE
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.gis.db.models.functions import Distance
 from django.core.exceptions import ValidationError
@@ -13,12 +18,14 @@ from django.utils.translation import gettext_lazy as _
 from django_filters.rest_framework import DjangoFilterBackend
 from pytz import UTC
 from rest_framework import serializers, status
+from rest_framework.exceptions import ParseError
 from rest_framework.generics import (
     GenericAPIView,
     ListAPIView,
     RetrieveAPIView,
     get_object_or_404,
 )
+from rest_framework.parsers import JSONParser
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from swapper import load_model
@@ -93,6 +100,21 @@ class DeviceKeyAuthenticationMixin(object):
         return super().get_authenticators()
 
 
+class GzipJSONParser(JSONParser):
+    def parse(self, stream, media_type=None, parser_context=None):
+        limit = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
+        if limit is None:
+            limit = DATA_UPLOAD_MAX_MEMORY_SIZE
+        try:
+            with gzip.GzipFile(fileobj=stream, mode="rb") as compressed:
+                data = compressed.read(limit + 1)
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise ParseError(_("Invalid gzip data.")) from exc
+        if len(data) > limit:
+            raise ParseError(_("Decompressed device data exceeds the upload limit."))
+        return super().parse(BytesIO(data), media_type, parser_context)
+
+
 class DeviceMetricView(
     DeviceKeyAuthenticationMixin, MonitoringApiViewMixin, GenericAPIView
 ):
@@ -120,6 +142,14 @@ class DeviceMetricView(
     serializer_class = serializers.Serializer
     permission_classes = [DevicePermission]
     schema = schema
+
+    def get_parsers(self):
+        if (
+            self.request
+            and self.request.headers.get("Content-Encoding", "").lower() == "gzip"
+        ):
+            return [GzipJSONParser()]
+        return super().get_parsers()
 
     @classmethod
     def invalidate_get_device_cache(cls, instance, **kwargs):
@@ -167,6 +197,7 @@ class DeviceMetricView(
 
     def post(self, request, pk):
         self.instance = self.get_object(pk)
+        self.check_object_permissions(request, self.instance)
         if self.instance._is_deactivated:
             # If the device is deactivated, do not accept data.
             # We don't use "Device.is_deactivated()" to avoid
