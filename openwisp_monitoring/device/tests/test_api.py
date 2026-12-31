@@ -482,7 +482,9 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         with self.subTest("valid payload at limit"), override_settings(
             DATA_UPLOAD_MAX_MEMORY_SIZE=len(body)
         ):
-            response = self.client.post(url, compressed, **headers)
+            response = self.client.post(
+                url, compressed, **{**headers, "HTTP_CONTENT_ENCODING": " GZip "}
+            )
             self.assertEqual(response.status_code, 200)
             write.assert_called_once()
             self.assertEqual(write.call_args.args[:2], (str(device.pk), data))
@@ -501,6 +503,18 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
                 response = self.client.post(url, payload, **headers)
                 self.assertEqual(response.status_code, 400)
                 write.assert_not_called()
+
+        with self.subTest("default decompressed size limit"), override_settings(
+            DATA_UPLOAD_MAX_MEMORY_SIZE=None
+        ):
+            padded = body.ljust(2_621_440)  # 2.5 MiB of valid JSON including whitespace
+            response = self.client.post(url, gzip.compress(padded), **headers)
+            self.assertEqual(response.status_code, 200)
+            write.assert_called_once()
+            write.reset_mock()
+            response = self.client.post(url, gzip.compress(padded + b" "), **headers)
+            self.assertEqual(response.status_code, 400)
+            write.assert_not_called()
 
         with self.subTest("device key from another organization"):
             other = self._create_device(organization=self._create_org(name="other"))

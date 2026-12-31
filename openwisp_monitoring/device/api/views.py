@@ -146,7 +146,8 @@ class DeviceMetricView(
     def get_parsers(self):
         if (
             self.request
-            and self.request.headers.get("Content-Encoding", "").lower() == "gzip"
+            and self.request.headers.get("Content-Encoding", "").strip().lower()
+            == "gzip"
         ):
             return [GzipJSONParser()]
         return super().get_parsers()
