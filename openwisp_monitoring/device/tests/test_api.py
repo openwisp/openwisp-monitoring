@@ -524,6 +524,26 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
             self.assertEqual(response.status_code, 403)
             write.assert_not_called()
 
+    @patch("openwisp_monitoring.device.api.views.write_device_metrics.delay")
+    def test_changed_device_key_after_cached_post(self, write):
+        device = self._create_device(organization=self._create_org())
+        data = self._data()
+        old_key = device.key
+        response = self._post_data(device.pk, old_key, data)
+        self.assertEqual(response.status_code, 200)
+
+        device.key = uuid4().hex
+        device.save(update_fields=["key"])
+        write.reset_mock()
+        response = self._post_data(device.pk, device.key, data)
+        self.assertEqual(response.status_code, 200)
+        write.assert_called_once()
+
+        write.reset_mock()
+        response = self._post_data(device.pk, old_key, data)
+        self.assertEqual(response.status_code, 403)
+        write.assert_not_called()
+
     def test_200_no_date_supplied(self):
         o = self._create_org()
         d = self._create_device(organization=o)
