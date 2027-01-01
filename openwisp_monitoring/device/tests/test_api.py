@@ -2,6 +2,7 @@ import gzip
 import json
 from copy import deepcopy
 from datetime import datetime, timedelta
+from io import BytesIO
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from django.test import override_settings, tag
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
+from rest_framework.exceptions import ParseError
 from swapper import load_model
 
 from openwisp_controller.config.tests.utils import CreateDeviceGroupMixin
@@ -26,7 +28,7 @@ from ... import settings as monitoring_settings
 from ...monitoring.configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
 from ...monitoring.signals import post_metric_write, pre_metric_write
 from ..api.serializers import WifiSessionSerializer
-from ..api.views import DeviceMetricView
+from ..api.views import DeviceMetricView, GzipJSONParser
 from ..signals import device_metrics_received
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
@@ -472,6 +474,22 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         # expected upload wlan1
         self.assertEqual(data["traces"][1][1][-1], 1.5)
 
+    def test_gzip_parser_limits_input(self):
+        class ShortReadStream(BytesIO):
+            def read(self, size=-1):
+                return super().read(min(size, 8))
+
+        report = gzip.compress(b'{"type":"DeviceMonitoring"}')
+        stream = ShortReadStream(report + b"\x00\x00")
+        with override_settings(DATA_UPLOAD_MAX_MEMORY_SIZE=len(report)):
+            self.assertEqual(
+                GzipJSONParser().parse(ShortReadStream(report)),
+                {"type": "DeviceMonitoring"},
+            )
+            with self.assertRaises(ParseError):
+                GzipJSONParser().parse(stream)
+        self.assertEqual(stream.tell(), len(report) + 1)
+
     @patch("openwisp_monitoring.device.api.views.write_device_metrics.delay")
     def test_gzip_metrics(self, write):
         device = self._create_device(organization=self._create_org())
@@ -491,6 +509,20 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
             write.assert_called_once()
             self.assertEqual(write.call_args.args[:2], (str(device.pk), data))
         write.reset_mock()
+
+        with self.subTest("compressed size limit"), override_settings(
+            DATA_UPLOAD_MAX_MEMORY_SIZE=len(body) + 1
+        ):
+            # Gzip padding changes the input size without changing the JSON.
+            at_limit = compressed.ljust(len(body) + 1, b"\x00")
+            response = self.client.post(url, at_limit, **headers)
+            self.assertEqual(response.status_code, 200)
+            write.assert_called_once()
+            write.reset_mock()
+            response = self.client.post(url, at_limit + b"\x00", **headers)
+            self.assertEqual(response.status_code, 400)
+            write.assert_not_called()
+
         for case, payload in (
             ("invalid header", b"invalid"),
             ("truncated trailer", compressed[:-1]),
@@ -506,7 +538,7 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
                 self.assertEqual(response.status_code, 400)
                 write.assert_not_called()
 
-        with self.subTest("default decompressed size limit"), override_settings(
+        with self.subTest("default upload limits"), override_settings(
             DATA_UPLOAD_MAX_MEMORY_SIZE=None
         ):
             padded = body.ljust(2_621_440)  # 2.5 MiB of valid JSON including whitespace
@@ -515,6 +547,12 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
             write.assert_called_once()
             write.reset_mock()
             response = self.client.post(url, gzip.compress(padded + b" "), **headers)
+            self.assertEqual(response.status_code, 400)
+            write.assert_not_called()
+            # With compression disabled, the gzip framing puts the input over the limit.
+            response = self.client.post(
+                url, gzip.compress(padded, compresslevel=0), **headers
+            )
             self.assertEqual(response.status_code, 400)
             write.assert_not_called()
 

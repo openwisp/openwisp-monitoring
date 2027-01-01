@@ -3,7 +3,7 @@ import logging
 import zlib
 from datetime import datetime
 from functools import partial
-from io import BytesIO
+from io import DEFAULT_BUFFER_SIZE, BytesIO
 
 from cache_memoize import cache_memoize
 from django.conf import settings
@@ -107,8 +107,18 @@ class GzipJSONParser(JSONParser):
         limit = settings.DATA_UPLOAD_MAX_MEMORY_SIZE
         if limit is None:
             limit = DATA_UPLOAD_MAX_MEMORY_SIZE
+        # Gzip padding counts towards the input limit but produces no output.
+        payload = BytesIO()
+        while payload.tell() <= limit:
+            chunk = stream.read(min(DEFAULT_BUFFER_SIZE, limit + 1 - payload.tell()))
+            if not chunk:
+                break
+            payload.write(chunk)
+        if payload.tell() > limit:
+            raise ParseError(_("Compressed device data exceeds the upload limit."))
+        payload.seek(0)
         try:
-            with gzip.GzipFile(fileobj=stream, mode="rb") as compressed:
+            with gzip.GzipFile(fileobj=payload, mode="rb") as compressed:
                 data = compressed.read(limit + 1)
         except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
             raise ParseError(_("Invalid gzip data.")) from exc
