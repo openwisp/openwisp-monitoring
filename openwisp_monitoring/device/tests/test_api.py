@@ -9,6 +9,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
+from django.db import transaction
 from django.test import override_settings, tag
 from django.urls import reverse
 from django.utils import timezone
@@ -25,6 +26,7 @@ from ... import settings as monitoring_settings
 from ...monitoring.configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
 from ...monitoring.signals import post_metric_write, pre_metric_write
 from ..api.serializers import WifiSessionSerializer
+from ..api.views import DeviceMetricView
 from ..signals import device_metrics_received
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
@@ -532,8 +534,12 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         response = self._post_data(device.pk, old_key, data)
         self.assertEqual(response.status_code, 200)
 
-        device.key = uuid4().hex
-        device.save(update_fields=["key"])
+        cache_key = DeviceMetricView.get_object.get_cache_key(None, device.pk)
+        with self.captureOnCommitCallbacks(execute=True):
+            device.key = uuid4().hex
+            device.save(update_fields=["key"])
+            self.assertIsNotNone(cache.get(cache_key))
+        self.assertIsNone(cache.get(cache_key))
         write.reset_mock()
         response = self._post_data(device.pk, device.key, data)
         self.assertEqual(response.status_code, 200)
@@ -543,6 +549,19 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         response = self._post_data(device.pk, old_key, data)
         self.assertEqual(response.status_code, 403)
         write.assert_not_called()
+
+    @patch("openwisp_monitoring.device.api.views.write_device_metrics.delay")
+    def test_rolled_back_key_change_keeps_cached_device(self, write):
+        device = self._create_device(organization=self._create_org())
+        response = self._post_data(device.pk, device.key, self._data())
+        self.assertEqual(response.status_code, 200)
+        cache_key = DeviceMetricView.get_object.get_cache_key(None, device.pk)
+        with self.captureOnCommitCallbacks(execute=True):
+            with transaction.atomic():
+                device.key = uuid4().hex
+                device.save(update_fields=["key"])
+                transaction.set_rollback(True)
+        self.assertIsNotNone(cache.get(cache_key))
 
     def test_200_no_date_supplied(self):
         o = self._create_org()

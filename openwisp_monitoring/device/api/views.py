@@ -2,6 +2,7 @@ import gzip
 import logging
 import zlib
 from datetime import datetime
+from functools import partial
 from io import BytesIO
 
 from cache_memoize import cache_memoize
@@ -10,6 +11,7 @@ from django.conf.global_settings import DATA_UPLOAD_MAX_MEMORY_SIZE
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.gis.db.models.functions import Distance
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import Count, Q
 from django.db.models.functions import Round
 from django.http import Http404
@@ -153,11 +155,21 @@ class DeviceMetricView(
         return super().get_parsers()
 
     @classmethod
+    def invalidate_device_cache_on_commit(cls, instance, using, **kwargs):
+        # An earlier cache miss could repopulate the cache with the old device.
+        transaction.on_commit(
+            partial(cls._invalidate_device_cache, instance.pk), using=using
+        )
+
+    @classmethod
     def invalidate_get_device_cache(cls, instance, **kwargs):
-        """Called from signal receiver which performs cache invalidation"""
+        cls._invalidate_device_cache(instance.pk)
+
+    @classmethod
+    def _invalidate_device_cache(cls, pk):
         view = cls()
-        view.get_object.invalidate(view, instance.pk)
-        logger.debug(f"invalidated view cache for device ID {instance.pk}")
+        view.get_object.invalidate(view, pk)
+        logger.debug(f"invalidated view cache for device ID {pk}")
 
     @classmethod
     def invalidate_get_charts_cache(cls, instance, *args, **kwargs):

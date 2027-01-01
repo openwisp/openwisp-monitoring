@@ -90,7 +90,7 @@ class DeviceMonitoringConfig(AppConfig):
             dispatch_uid="device_post_save_receiver",
         )
         post_save.connect(
-            DeviceMetricView.invalidate_get_device_cache,
+            DeviceMetricView.invalidate_device_cache_on_commit,
             sender=Device,
             dispatch_uid="device_post_save_invalidate_view_device_cache",
         )
