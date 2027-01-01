@@ -1,6 +1,6 @@
 import json
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -1936,11 +1936,23 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         timeseries_db.create_database()
         manage_short_retention_policy()
 
+    def _same_shard_base_time(self):
+        utc_now = timezone.now().astimezone(UTC)
+        # Keep the seed and posted readings inside a single UTC hour/day shard.
+        if utc_now.minute == 0 and utc_now.second < 10:
+            step_back = timedelta(hours=12 if utc_now.hour == 0 else 1)
+            return utc_now.replace(minute=0, second=0, microsecond=0) - step_back
+        return utc_now.replace(minute=0, second=0, microsecond=0)
+
     @tag("flaky_with_udp_writes")
     def test_memory_upgrade_existing_float_shard(self):
         self._reset_timeseries_db()
         try:
             device1, device2 = self._create_two_org_devices()
+            base_time = self._same_shard_base_time()
+            t0 = base_time.strftime("%d-%m-%Y_%H:%M:%S.%f")
+            t1 = (base_time + timedelta(seconds=1)).strftime("%d-%m-%Y_%H:%M:%S.%f")
+            t2 = (base_time + timedelta(seconds=2)).strftime("%d-%m-%Y_%H:%M:%S.%f")
             float_memory_data = {
                 "type": "DeviceMonitoring",
                 "resources": {
@@ -1959,12 +1971,14 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
                 side_effect=lambda value: value,
                 create=True,
             ):
-                r_pre = self._post_data(device1.id, device1.key, float_memory_data)
+                r_pre = self._post_data(
+                    device1.id, device1.key, float_memory_data, time=t0
+                )
                 self.assertEqual(r_pre.status_code, 200)
 
-            r1 = self._post_data(device1.id, device1.key, float_memory_data)
+            r1 = self._post_data(device1.id, device1.key, float_memory_data, time=t1)
             self.assertEqual(r1.status_code, 200)
-            r2 = self._post_data(device2.id, device2.key, float_memory_data)
+            r2 = self._post_data(device2.id, device2.key, float_memory_data, time=t2)
             self.assertEqual(r2.status_code, 200)
 
             expected_counts = [(device1, 2), (device2, 1)]
@@ -1982,7 +1996,10 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         self._reset_timeseries_db()
         try:
             device1, device2 = self._create_two_org_devices()
-            timeseries_db.write("disk", {"used_disk": 100})
+            base_time = self._same_shard_base_time()
+            t1 = (base_time + timedelta(seconds=1)).strftime("%d-%m-%Y_%H:%M:%S.%f")
+            t2 = (base_time + timedelta(seconds=2)).strftime("%d-%m-%Y_%H:%M:%S.%f")
+            timeseries_db.write("disk", {"used_disk": 100}, timestamp=base_time)
             normal_disk_data = {
                 "type": "DeviceMonitoring",
                 "resources": {
@@ -1998,9 +2015,9 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
                     ]
                 },
             }
-            r1 = self._post_data(device1.id, device1.key, normal_disk_data)
+            r1 = self._post_data(device1.id, device1.key, normal_disk_data, time=t1)
             self.assertEqual(r1.status_code, 200)
-            r2 = self._post_data(device2.id, device2.key, normal_disk_data)
+            r2 = self._post_data(device2.id, device2.key, normal_disk_data, time=t2)
             self.assertEqual(r2.status_code, 200)
 
             for device in (device1, device2):
