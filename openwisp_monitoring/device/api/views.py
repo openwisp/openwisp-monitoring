@@ -4,12 +4,14 @@ import zlib
 from datetime import datetime
 from functools import partial
 from io import DEFAULT_BUFFER_SIZE, BytesIO
+from uuid import uuid4
 
 from cache_memoize import cache_memoize
 from django.conf import settings
 from django.conf.global_settings import DATA_UPLOAD_MAX_MEMORY_SIZE
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.gis.db.models.functions import Distance
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Count, Q
@@ -79,9 +81,14 @@ Location = load_model("geo", "Location")
 WifiSession = load_model("device_monitoring", "WifiSession")
 
 
+def _device_generation_key(pk):
+    return f"monitoring.device-metric.generation.{pk}"
+
+
 def get_device_args_rewrite(view, pk):
-    """Use only the PK parameter for calculating the cache key"""
-    return pk.hex
+    # Late writes must stay under the generation used when the lookup started.
+    generation = cache.get_or_set(_device_generation_key(pk), uuid4, CACHE_TIMEOUT)
+    return pk, generation
 
 
 def get_charts_args_rewrite(view, request, pk):
@@ -177,8 +184,8 @@ class DeviceMetricView(
 
     @classmethod
     def _invalidate_device_cache(cls, pk):
-        view = cls()
-        view.get_object.invalidate(view, pk)
+        cache_key = cls.get_object.get_cache_key(None, pk)
+        cache.delete_many([_device_generation_key(pk), cache_key])
         logger.debug(f"invalidated view cache for device ID {pk}")
 
     @classmethod

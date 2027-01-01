@@ -573,11 +573,15 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         self.assertEqual(response.status_code, 200)
 
         cache_key = DeviceMetricView.get_object.get_cache_key(None, device.pk)
+        previous_device = cache.get(cache_key)
+        self.assertIsNotNone(previous_device)
         with self.captureOnCommitCallbacks(execute=True):
             device.key = uuid4().hex
             device.save(update_fields=["key"])
             self.assertIsNotNone(cache.get(cache_key))
         self.assertIsNone(cache.get(cache_key))
+        # Simulate an earlier lookup writing its result after invalidation.
+        cache.set(cache_key, previous_device)
         write.reset_mock()
         response = self._post_data(device.pk, device.key, data)
         self.assertEqual(response.status_code, 200)
