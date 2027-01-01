@@ -1,4 +1,6 @@
+import json
 import logging
+import math
 import operator
 import re
 import sys
@@ -172,6 +174,97 @@ class DatabaseClient(object):
             database=database,
         )
 
+    _FIELD_TYPE_CONFLICT_RE = re.compile(
+        r'field type conflict: input field "([^"]+)" on measurement '
+        r'"([^"]+)" is type \w+, already exists as type (integer|float)'
+    )
+
+    @classmethod
+    def _extract_field_type_conflicts(cls, exception):
+        content = getattr(exception, "content", None)
+        if isinstance(content, bytes):
+            content = content.decode("utf-8", errors="ignore")
+        message = content if isinstance(content, str) and content else str(exception)
+        if message.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(message)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                message = parsed["error"]
+        else:
+            message = message.replace('\\"', '"')
+        conflicts = {}
+        for (
+            field_name,
+            measurement,
+            existing_type,
+        ) in cls._FIELD_TYPE_CONFLICT_RE.findall(message):
+            conflicts[(measurement, field_name)] = existing_type
+        return conflicts
+
+    @staticmethod
+    def _coerce_field_value(value, existing_type):
+        if isinstance(value, bool):
+            return value
+        if existing_type == "float" and isinstance(value, int):
+            return float(value)
+        if existing_type == "integer" and isinstance(value, float):
+            if math.isfinite(value):
+                return int(round(value))
+        return value
+
+    @classmethod
+    def _coerce_conflicting_points(cls, points, conflicts, coerced_fields):
+        if not conflicts:
+            return None
+        changed = False
+        new_points = []
+        for point in points:
+            measurement = point.get("measurement")
+            fields = point.get("fields")
+            if not isinstance(fields, dict):
+                new_points.append(point)
+                continue
+            updated_fields = None
+            for field_name, value in fields.items():
+                key = (measurement, field_name)
+                if key in coerced_fields or key not in conflicts:
+                    continue
+                coerced_value = cls._coerce_field_value(value, conflicts[key])
+                if coerced_value != value or type(coerced_value) is not type(value):
+                    if updated_fields is None:
+                        updated_fields = dict(fields)
+                    updated_fields[field_name] = coerced_value
+                    changed = True
+            if updated_fields is not None:
+                new_point = dict(point)
+                new_point["fields"] = updated_fields
+                new_points.append(new_point)
+            else:
+                new_points.append(point)
+        if not changed:
+            return None
+        coerced_fields.update(conflicts.keys())
+        return new_points
+
+    def _write_points(self, points, database, retention_policy):
+        db = self.dbs["short"] if retention_policy else self.dbs["default"]
+        # If the size of data exceeds the limit of the UDP packet, then
+        # fallback to use TCP connection for writing data.
+        # Note: UDP writes are fire-and-forget and do not return HTTP 400
+        # responses, so shard conflict recovery applies to HTTP writes only.
+        lines = make_lines({"points": points})
+        if sys.getsizeof(lines) > 65000:
+            # Size exceeds UDP limit, write using TCP.
+            db = self.dbs["__all__"]
+        return db.write_points(
+            points=lines.split("\n")[:-1],
+            database=database,
+            retention_policy=retention_policy,
+            protocol="line",
+        )
+
     def _write(self, points, database, retention_policy):
         """
         Write data points in the specified database.
@@ -190,28 +283,32 @@ class DatabaseClient(object):
         Raises:
             TimeseriesWriteException: If there is an error while writing the data points.
         """
-        db = self.dbs["short"] if retention_policy else self.dbs["default"]
-        # If the size of data exceeds the limit of the UDP packet, then
-        # fallback to use TCP connection for writing data.
-        lines = make_lines({"points": points})
-        if sys.getsizeof(lines) > 65000:
-            # Size exceeds UDP limit, write using TCP.
-            db = self.dbs["__all__"]
-        try:
-            return db.write_points(
-                points=lines.split("\n")[:-1],
-                database=database,
-                retention_policy=retention_policy,
-                protocol="line",
-            )
-        except Exception as exception:
-            logger.warning(f"got exception while writing to tsdb: {exception}")
-            if isinstance(exception, self.client_error):
-                exception_code = getattr(exception, "code", None)
-                # do not retry any request which returns 400
-                if exception_code == 400:
-                    return
-            raise TimeseriesWriteException
+        pending_points = points
+        coerced_fields = set()
+        while pending_points:
+            try:
+                return self._write_points(pending_points, database, retention_policy)
+            except Exception as exception:
+                if isinstance(exception, self.client_error):
+                    exception_code = getattr(exception, "code", None)
+                    if exception_code == 400:
+                        conflicts = self._extract_field_type_conflicts(exception)
+                        next_points = self._coerce_conflicting_points(
+                            pending_points, conflicts, coerced_fields
+                        )
+                        if next_points:
+                            logger.debug(
+                                "Retrying InfluxDB write after field type "
+                                f"conflict coercion: {exception}"
+                            )
+                            pending_points = next_points
+                            continue
+                        logger.warning(
+                            f"got exception while writing to tsdb: {exception}"
+                        )
+                        return
+                logger.warning(f"got exception while writing to tsdb: {exception}")
+                raise TimeseriesWriteException
 
     def _get_timestamp(self, timestamp=None):
         timestamp = timestamp or now()

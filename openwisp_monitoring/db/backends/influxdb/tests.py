@@ -364,6 +364,76 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
                 "points crosses retention policy"
             )
 
+    def test_write_retries_on_memory_field_type_conflict(self):
+        side_effects = [
+            InfluxDBClientError(
+                content=(
+                    '{"error":"partial write: field type conflict: input field '
+                    '\\"buffered_memory\\" on measurement \\"memory\\" is type '
+                    'integer, already exists as type float dropped=1"}'
+                ),
+                code=400,
+            ),
+            InfluxDBClientError(
+                content=(
+                    '{"error":"partial write: field type conflict: input field '
+                    '\\"total_memory\\" on measurement \\"memory\\" is type '
+                    'integer, already exists as type float dropped=1"}'
+                ),
+                code=400,
+            ),
+            True,
+        ]
+        with patch.object(
+            InfluxDBClient, "write", side_effect=side_effects
+        ) as mock_write:
+            timeseries_db.write(
+                "memory",
+                {
+                    "total_memory": 4000,
+                    "buffered_memory": 1000,
+                    "percent_used": 25.0,
+                },
+            )
+        self.assertEqual(mock_write.call_count, 3)
+        final_lines = mock_write.call_args.kwargs["data"]
+        self.assertIn("buffered_memory=1000.0", final_lines[0])
+        self.assertIn("total_memory=4000.0", final_lines[0])
+
+    def test_write_retries_on_disk_float_to_int_conflict(self):
+        side_effects = [
+            InfluxDBClientError(
+                content=(
+                    '{"error":"partial write: field type conflict: input field '
+                    '\\"used_disk\\" on measurement \\"disk\\" is type '
+                    'float, already exists as type integer dropped=1"}'
+                ),
+                code=400,
+            ),
+            True,
+        ]
+        with patch.object(
+            InfluxDBClient, "write", side_effect=side_effects
+        ) as mock_write:
+            timeseries_db.write("disk", {"used_disk": 100.0})
+        self.assertEqual(mock_write.call_count, 2)
+        final_lines = mock_write.call_args.kwargs["data"]
+        self.assertIn("used_disk=100i", final_lines[0])
+
+    @capture_stderr()
+    def test_write_stops_retrying_after_field_already_coerced(self):
+        err = InfluxDBClientError(
+            content=(
+                '{"error":"partial write: field type conflict: input field '
+                '\\"used_disk\\" on measurement \\"disk\\" is type '
+                'integer, already exists as type float dropped=1"}'
+            ),
+            code=400,
+        )
+        with patch.object(InfluxDBClient, "write", side_effect=err) as mock_write:
+            timeseries_db.write("disk", {"used_disk": 100})
+        self.assertEqual(mock_write.call_count, 2)
+
     @patch.object(
         InfluxDBClient, "write", side_effect=InfluxDBServerError("Server error")
     )
