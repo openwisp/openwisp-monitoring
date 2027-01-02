@@ -84,6 +84,11 @@ Timeseries Database Options
     writing timeseries data, if the size of the data exceeds 64KB, TCP
     mode will be used instead.
 
+    Because UDP writes are fire-and-forget and do not return InfluxDB HTTP
+    400 conflict responses, automatic shard field-type coercion applies
+    only to HTTP/TCP writes; in UDP mode, points that conflict with an
+    existing active shard type may be dropped until the shard rotates.
+
 .. note::
 
     If you want to use the ``openwisp_monitoring.db.backends.influxdb``

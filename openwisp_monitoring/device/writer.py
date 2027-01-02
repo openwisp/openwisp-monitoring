@@ -309,26 +309,26 @@ class DeviceDataWriter(object):
         try:
             value = 100 * used_bytes / size_bytes
         except ZeroDivisionError:
-            value = 100
+            value = 100.0
         self._append_metric_data(metric, value, current, time=time)
 
     def _write_memory(
         self, memory, primary_key, content_type, current=False, time=None
     ):
         extra_values = {
-            "total_memory": memory["total"],
-            "free_memory": memory["free"],
-            "buffered_memory": memory["buffered"],
-            "shared_memory": memory["shared"],
+            "total_memory": int(memory["total"]),
+            "free_memory": int(memory["free"]),
+            "buffered_memory": int(memory["buffered"]),
+            "shared_memory": int(memory["shared"]),
         }
-        if "cached" in memory:
-            extra_values["cached_memory"] = memory.get("cached")
+        if memory.get("cached") is not None:
+            extra_values["cached_memory"] = int(memory["cached"])
         percent_used = 100 * (
             1 - (memory["free"] + memory["buffered"]) / memory["total"]
         )
         # Available Memory is not shown in some systems (older openwrt versions)
-        if "available" in memory:
-            extra_values.update({"available_memory": memory["available"]})
+        if memory.get("available") is not None:
+            extra_values.update({"available_memory": int(memory["available"])})
             if memory["available"] > memory["free"]:
                 percent_used = 100 * (
                     1 - (memory["available"] + memory["buffered"]) / memory["total"]

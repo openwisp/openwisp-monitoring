@@ -1,4 +1,6 @@
+import math
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from celery.exceptions import Retry
@@ -363,6 +365,156 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
                 "Writing metric should not be retried when data "
                 "points crosses retention policy"
             )
+
+    def test_write_retries_on_memory_field_type_conflict(self):
+        side_effects = [
+            InfluxDBClientError(
+                content=(
+                    '{"error":"partial write: field type conflict: input field '
+                    '\\"buffered_memory\\" on measurement \\"memory\\" is type '
+                    'integer, already exists as type float dropped=1"}'
+                ),
+                code=400,
+            ),
+            InfluxDBClientError(
+                content=(
+                    '{"error":"partial write: field type conflict: input field '
+                    '\\"total_memory\\" on measurement \\"memory\\" is type '
+                    'integer, already exists as type float dropped=1"}'
+                ),
+                code=400,
+            ),
+            True,
+        ]
+        with patch.object(
+            InfluxDBClient, "write", side_effect=side_effects
+        ) as mock_write:
+            timeseries_db.write(
+                "memory",
+                {
+                    "total_memory": 4000,
+                    "buffered_memory": 1000,
+                    "percent_used": 25.0,
+                },
+            )
+        self.assertEqual(mock_write.call_count, 3)
+        final_lines = mock_write.call_args.kwargs["data"]
+        self.assertIn("buffered_memory=1000.0", final_lines[0])
+        self.assertIn("total_memory=4000.0", final_lines[0])
+
+    def test_write_retries_on_disk_float_to_int_conflict(self):
+        side_effects = [
+            InfluxDBClientError(
+                content=(
+                    '{"error":"partial write: field type conflict: input field '
+                    '\\"used_disk\\" on measurement \\"disk\\" is type '
+                    'float, already exists as type integer dropped=1"}'
+                ),
+                code=400,
+            ),
+            True,
+        ]
+        with patch.object(
+            InfluxDBClient, "write", side_effect=side_effects
+        ) as mock_write:
+            timeseries_db.write("disk", {"used_disk": 100.0})
+        self.assertEqual(mock_write.call_count, 2)
+        final_lines = mock_write.call_args.kwargs["data"]
+        self.assertIn("used_disk=100i", final_lines[0])
+
+    @capture_stderr()
+    def test_write_stops_retrying_after_field_already_coerced(self):
+        err = InfluxDBClientError(
+            content=(
+                '{"error":"partial write: field type conflict: input field '
+                '\\"used_disk\\" on measurement \\"disk\\" is type '
+                'integer, already exists as type float dropped=1"}'
+            ),
+            code=400,
+        )
+        with patch.object(InfluxDBClient, "write", side_effect=err) as mock_write:
+            timeseries_db.write("disk", {"used_disk": 100})
+        self.assertEqual(mock_write.call_count, 2)
+
+    def test_extract_field_type_conflicts_formats(self):
+        bytes_err = SimpleNamespace(
+            content=(
+                b'{"error":"partial write: field type conflict: input field '
+                b'\\"used_disk\\" on measurement \\"disk\\" is type '
+                b'integer, already exists as type float dropped=1"}'
+            )
+        )
+        malformed_json_err = SimpleNamespace(
+            content=(
+                '{invalid json field type conflict: input field "used_disk" '
+                'on measurement "disk" is type integer, already exists as type float'
+            )
+        )
+        plain_str_err = Exception(
+            'field type conflict: input field \\"used_disk\\" on measurement '
+            '\\"disk\\" is type integer, already exists as type float'
+        )
+        expected = {("disk", "used_disk"): "float"}
+        for err in (bytes_err, malformed_json_err, plain_str_err):
+            self.assertEqual(timeseries_db._extract_field_type_conflicts(err), expected)
+
+    def test_coerce_field_value_and_points_edge_cases(self):
+        self.assertIs(timeseries_db._coerce_field_value(True, "float"), True)
+        self.assertTrue(
+            math.isnan(timeseries_db._coerce_field_value(float("nan"), "integer"))
+        )
+        self.assertEqual(timeseries_db._coerce_field_value("ok", "integer"), "ok")
+        conflicts = {("disk", "used_disk"): "integer"}
+        points = [
+            {"measurement": "disk", "fields": None},
+            {"measurement": "disk", "fields": {"other": 1}},
+            {
+                "measurement": "disk",
+                "fields": {"used_disk": 100.0, "flag": True, "label": "ok"},
+            },
+        ]
+        coerced_fields = set()
+        coerced = timeseries_db._coerce_conflicting_points(
+            points, conflicts, coerced_fields
+        )
+        self.assertIsNotNone(coerced)
+        self.assertIsNone(coerced[0]["fields"])
+        self.assertEqual(coerced[1]["fields"], {"other": 1})
+        self.assertEqual(type(coerced[2]["fields"]["used_disk"]), int)
+        self.assertEqual(coerced[2]["fields"]["used_disk"], 100)
+        self.assertIs(coerced[2]["fields"]["flag"], True)
+        self.assertIsNone(
+            timeseries_db._coerce_conflicting_points(
+                [{"measurement": "disk", "fields": {"flag": True}}],
+                {("disk", "flag"): "float"},
+                set(),
+            )
+        )
+
+    def test_batch_write_retries_with_non_conflicting_and_bool_fields(self):
+        err = InfluxDBClientError(
+            content=(
+                '{"error":"partial write: field type conflict: input field '
+                '\\"used_disk\\" on measurement \\"disk\\" is type '
+                'float, already exists as type integer dropped=1"}'
+            ),
+            code=400,
+        )
+        with patch.object(
+            InfluxDBClient, "write", side_effect=[err, True]
+        ) as mock_write:
+            timeseries_db.batch_write(
+                [
+                    {"name": "disk", "values": {"other": 1}},
+                    {"name": "disk", "values": {"used_disk": 100.0, "flag": True}},
+                ]
+            )
+        self.assertEqual(mock_write.call_count, 2)
+        final_lines = mock_write.call_args.kwargs["data"]
+        self.assertEqual(len(final_lines), 2)
+        self.assertIn("other=1i", final_lines[0])
+        self.assertIn("used_disk=100i", final_lines[1])
+        self.assertRegex(final_lines[1], r"flag=(?:True|true|t)\b")
 
     @patch.object(
         InfluxDBClient, "write", side_effect=InfluxDBServerError("Server error")

@@ -1,6 +1,6 @@
 import json
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -21,10 +21,12 @@ from openwisp_users.tests.utils import TestMultitenantAdminMixin
 from openwisp_utils.tests import capture_any_output, catch_signal
 
 from ... import settings as monitoring_settings
+from ...db import timeseries_db
 from ...monitoring.configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
 from ...monitoring.signals import post_metric_write, pre_metric_write
 from ..api.serializers import WifiSessionSerializer
 from ..signals import device_metrics_received
+from ..utils import manage_short_retention_policy
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
 start_time = timezone.now()
@@ -1851,6 +1853,200 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         url = reverse("monitoring:api_device_metric_list", args=[device.pk])
         response = self.client.get(url, {"is_healthy": "false"})
         self.assertEqual(response.status_code, 403)
+
+    def _create_two_org_devices(self):
+        org1 = self._create_org(name="org1")
+        org2 = self._create_org(name="org2")
+        device1 = self._create_device(
+            name="device1", mac_address="00:00:00:00:00:01", organization=org1
+        )
+        device2 = self._create_device(
+            name="device2", mac_address="00:00:00:00:00:02", organization=org2
+        )
+        return device1, device2
+
+    def test_disk_fallback_does_not_block_later_readings(self):
+        device1, device2 = self._create_two_org_devices()
+        empty_disk_data = {
+            "type": "DeviceMonitoring",
+            "resources": {"disk": []},
+        }
+        normal_disk_data = {
+            "type": "DeviceMonitoring",
+            "resources": {
+                "disk": [
+                    {
+                        "mount_point": "/",
+                        "filesystem": "/dev/root",
+                        "used_bytes": 18792,
+                        "available_bytes": 233984,
+                        "used_percent": 7,
+                        "size_bytes": 258016,
+                    }
+                ]
+            },
+        }
+        r2 = self._post_data(device2.id, device2.key, empty_disk_data)
+        self.assertEqual(r2.status_code, 200)
+        r1 = self._post_data(device1.id, device1.key, normal_disk_data)
+        self.assertEqual(r1.status_code, 200)
+
+        m2 = self.metric_queryset.get(key="disk", object_id=device2.pk)
+        points2 = self._read_metric(m2, order="-time")
+        self.assertEqual(len(points2), 1)
+        self.assertEqual(points2[0]["used_disk"], 100.0)
+
+        m1 = self.metric_queryset.get(key="disk", object_id=device1.pk)
+        points1 = self._read_metric(m1, order="-time")
+        self.assertEqual(len(points1), 1)
+        self.assertAlmostEqual(points1[0]["used_disk"], 100 * 18792 / 258016)
+
+    def test_memory_byte_counts_round_trip_as_integers(self):
+        device1, device2 = self._create_two_org_devices()
+        float_memory_data = {
+            "type": "DeviceMonitoring",
+            "resources": {
+                "memory": {
+                    "total": 4000.0,
+                    "free": 1000.0,
+                    "buffered": 1000.0,
+                    "shared": 1000.0,
+                    "cached": 1000.0,
+                    "available": 1000.0,
+                }
+            },
+        }
+        int_memory_data = {
+            "type": "DeviceMonitoring",
+            "resources": {
+                "memory": {
+                    "total": 4000,
+                    "free": 1000,
+                    "buffered": 1000,
+                    "shared": 1000,
+                    "cached": 1000,
+                    "available": 1000,
+                }
+            },
+        }
+        r1 = self._post_data(device1.id, device1.key, float_memory_data)
+        self.assertEqual(r1.status_code, 200)
+        r2 = self._post_data(device2.id, device2.key, int_memory_data)
+        self.assertEqual(r2.status_code, 200)
+
+        expected_fields = {
+            "total_memory": 4000,
+            "free_memory": 1000,
+            "buffered_memory": 1000,
+            "shared_memory": 1000,
+            "cached_memory": 1000,
+            "available_memory": 1000,
+        }
+        for device in (device1, device2):
+            metric = self.metric_queryset.get(key="memory", object_id=device.pk)
+            points = self._read_metric(metric, order="-time", extra_fields="*")
+            self.assertEqual(len(points), 1)
+            for field, expected in expected_fields.items():
+                self.assertIs(type(points[0][field]), int)
+                self.assertEqual(points[0][field], expected)
+
+    def _reset_timeseries_db(self):
+        timeseries_db.drop_database()
+        timeseries_db.create_database()
+        manage_short_retention_policy()
+
+    def _same_shard_base_time(self):
+        utc_now = timezone.now().astimezone(UTC)
+        # Keep the seed and posted readings inside a single UTC hour/day shard.
+        if utc_now.minute == 0 and utc_now.second < 10:
+            step_back = timedelta(hours=12 if utc_now.hour == 0 else 1)
+            return utc_now.replace(minute=0, second=0, microsecond=0) - step_back
+        return utc_now.replace(minute=0, second=0, microsecond=0)
+
+    @tag("flaky_with_udp_writes")
+    def test_memory_upgrade_existing_float_shard(self):
+        self._reset_timeseries_db()
+        try:
+            device1, device2 = self._create_two_org_devices()
+            base_time = self._same_shard_base_time()
+            t0 = base_time.strftime("%d-%m-%Y_%H:%M:%S.%f")
+            t1 = (base_time + timedelta(seconds=1)).strftime("%d-%m-%Y_%H:%M:%S.%f")
+            t2 = (base_time + timedelta(seconds=2)).strftime("%d-%m-%Y_%H:%M:%S.%f")
+            float_memory_data = {
+                "type": "DeviceMonitoring",
+                "resources": {
+                    "memory": {
+                        "total": 4000.0,
+                        "free": 1000.0,
+                        "buffered": 1000.0,
+                        "shared": 1000.0,
+                        "cached": 1000.0,
+                        "available": 1000.0,
+                    }
+                },
+            }
+            with patch(
+                "openwisp_monitoring.device.writer.int",
+                side_effect=lambda value: value,
+                create=True,
+            ):
+                r_pre = self._post_data(
+                    device1.id, device1.key, float_memory_data, time=t0
+                )
+                self.assertEqual(r_pre.status_code, 200)
+
+            r1 = self._post_data(device1.id, device1.key, float_memory_data, time=t1)
+            self.assertEqual(r1.status_code, 200)
+            r2 = self._post_data(device2.id, device2.key, float_memory_data, time=t2)
+            self.assertEqual(r2.status_code, 200)
+
+            expected_counts = [(device1, 2), (device2, 1)]
+            for device, count in expected_counts:
+                metric = self.metric_queryset.get(key="memory", object_id=device.pk)
+                points = self._read_metric(metric, order="-time", extra_fields="*")
+                self.assertEqual(len(points), count)
+                self.assertIs(type(points[0]["total_memory"]), float)
+                self.assertEqual(points[0]["total_memory"], 4000)
+        finally:
+            self._reset_timeseries_db()
+
+    @tag("flaky_with_udp_writes")
+    def test_disk_upgrade_existing_int_shard(self):
+        self._reset_timeseries_db()
+        try:
+            device1, device2 = self._create_two_org_devices()
+            base_time = self._same_shard_base_time()
+            t1 = (base_time + timedelta(seconds=1)).strftime("%d-%m-%Y_%H:%M:%S.%f")
+            t2 = (base_time + timedelta(seconds=2)).strftime("%d-%m-%Y_%H:%M:%S.%f")
+            timeseries_db.write("disk", {"used_disk": 100}, timestamp=base_time)
+            normal_disk_data = {
+                "type": "DeviceMonitoring",
+                "resources": {
+                    "disk": [
+                        {
+                            "mount_point": "/",
+                            "filesystem": "/dev/root",
+                            "used_bytes": 18792,
+                            "available_bytes": 233984,
+                            "used_percent": 7,
+                            "size_bytes": 258016,
+                        }
+                    ]
+                },
+            }
+            r1 = self._post_data(device1.id, device1.key, normal_disk_data, time=t1)
+            self.assertEqual(r1.status_code, 200)
+            r2 = self._post_data(device2.id, device2.key, normal_disk_data, time=t2)
+            self.assertEqual(r2.status_code, 200)
+
+            for device in (device1, device2):
+                metric = self.metric_queryset.get(key="disk", object_id=device.pk)
+                points = self._read_metric(metric, order="-time")
+                self.assertEqual(len(points), 1)
+                self.assertIs(type(points[0]["used_disk"]), int)
+                self.assertEqual(points[0]["used_disk"], round(100 * 18792 / 258016))
+        finally:
+            self._reset_timeseries_db()
 
 
 class TestGeoApi(TestGeoMixin, AuthenticationMixin, DeviceMonitoringTestCase):
