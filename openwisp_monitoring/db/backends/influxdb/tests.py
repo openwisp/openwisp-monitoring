@@ -456,9 +456,7 @@ class TestDatabaseClient(TestMonitoringMixin, TestCase):
         )
         expected = {("disk", "used_disk"): "float"}
         for err in (bytes_err, malformed_json_err, plain_str_err):
-            self.assertEqual(
-                timeseries_db._extract_field_type_conflicts(err), expected
-            )
+            self.assertEqual(timeseries_db._extract_field_type_conflicts(err), expected)
 
     def test_coerce_field_value_and_points_edge_cases(self):
         self.assertIs(timeseries_db._coerce_field_value(True, "float"), True)
