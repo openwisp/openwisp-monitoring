@@ -6,6 +6,9 @@ from swapper import load_model
 
 from openwisp_monitoring.check.classes import Ping
 from openwisp_monitoring.check.tests import _FPING_REACHABLE
+from openwisp_monitoring.check.tests.test_models import (
+    TestGroupChecks as BaseTestGroupChecks,
+)
 from openwisp_monitoring.check.tests.test_models import TestModels as BaseTestModels
 from openwisp_monitoring.check.tests.test_ping import TestPing as BaseTestPing
 from openwisp_monitoring.check.tests.test_utils import TestUtils as BaseTestUtils
@@ -19,6 +22,10 @@ class TestUtils(BaseTestUtils, TestDeviceMonitoringMixin, TransactionTestCase):
 
 
 class TestPing(BaseTestPing, TestDeviceMonitoringMixin, TransactionTestCase):
+    pass
+
+
+class TestGroupChecks(BaseTestGroupChecks):
     pass
 
 
@@ -41,6 +48,7 @@ class TestModels(BaseTestModels, TestDeviceMonitoringMixin, TransactionTestCase)
 
 
 # this is necessary to avoid excuting the base test suites
+del BaseTestGroupChecks
 del BaseTestModels
 del BaseTestPing
 del BaseTestUtils

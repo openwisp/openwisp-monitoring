@@ -5,6 +5,9 @@ from openwisp_monitoring.monitoring.tests.test_db_creation import (
     TestDatabase as BaseTestDatabase,
 )
 from openwisp_monitoring.monitoring.tests.test_models import (
+    TestGroupAlertSettingsCache as BaseTestGroupAlertSettingsCache,
+)
+from openwisp_monitoring.monitoring.tests.test_models import (
     TestModels as BaseTestModels,
 )
 from openwisp_monitoring.monitoring.tests.test_monitoring_notifications import (
@@ -44,6 +47,10 @@ class TestMonitoringNotifications(BaseTestMonitoringNotifications):
     pass
 
 
+class TestGroupAlertSettingsCache(BaseTestGroupAlertSettingsCache):
+    pass
+
+
 class TestTransactionMonitoringNotifications(
     BaseTestTransactionMonitoringNotifications
 ):
@@ -54,5 +61,6 @@ class TestTransactionMonitoringNotifications(
 del BaseTestDatabase
 del BaseTestCharts
 del BaseTestModels
+del BaseTestGroupAlertSettingsCache
 del BaseTestMonitoringNotifications
 del BaseTestTransactionMonitoringNotifications

@@ -525,6 +525,10 @@ class AbstractDeviceMonitoring(TimeStampedEditableModel):
 
     @classmethod
     def handle_critical_metric(cls, instance, **kwargs):
+        from ...check.group import is_group_check
+
+        if is_group_check(instance):
+            return
         critical_metrics = cls._get_critical_metric_keys()
         if instance.check_type in critical_metrics:
             try:

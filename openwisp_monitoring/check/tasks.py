@@ -11,6 +11,8 @@ from swapper import load_model
 from openwisp_utils.tasks import OpenwispCeleryTask
 
 from . import settings as app_settings
+from .group import get_device_group_content_type
+from .group import sync_device_checks as apply_group_checks
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,7 @@ def run_checks(checks=None):
     iterator = (
         get_check_model()
         .objects.filter(is_active=True, check_type__in=runnable_checks)
+        .exclude(content_type=get_device_group_content_type())
         .only("id")
         .values("id")
         .iterator()
@@ -73,6 +76,17 @@ def perform_check(uuid):
     result = check.perform_check()
     if settings.DEBUG:  # pragma: nocover
         print(json.dumps(result, indent=4, sort_keys=True))
+
+
+@shared_task(base=OpenwispCeleryTask)
+def sync_device_checks(device_id):
+    """Applies the device group check configuration to an existing device."""
+    Device = load_model("config", "Device")
+    device = Device.objects.select_related("group").filter(pk=device_id).first()
+    if device is None:
+        logger.warning(f"The device with uuid {device_id} has been deleted")
+        return
+    apply_group_checks(device)
 
 
 @shared_task(base=OpenwispCeleryTask)

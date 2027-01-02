@@ -1,12 +1,15 @@
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError
-from django.test import TestCase, tag
+from django.db import IntegrityError, connection, transaction
+from django.db.migrations.loader import MigrationLoader
+from django.test import TestCase, TransactionTestCase, tag
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from freezegun import freeze_time
 from swapper import load_model
@@ -15,6 +18,7 @@ from openwisp_utils.tests import catch_signal
 
 from .. import settings as app_settings
 from ..exceptions import InvalidChartConfigException, InvalidMetricConfigException
+from ..migrations import backfill_group_metrics, preserve_disabled_iperf3_alerts
 from ..signals import post_metric_write, pre_metric_write, threshold_crossed
 from . import TestMonitoringMixin
 
@@ -23,6 +27,8 @@ ten_minutes_ago = start_time - timedelta(minutes=10)
 Metric = load_model("monitoring", "Metric")
 AlertSettings = load_model("monitoring", "AlertSettings")
 Notification = load_model("openwisp_notifications", "Notification")
+Device = load_model("config", "Device")
+DeviceGroup = load_model("config", "DeviceGroup")
 
 
 class TestModels(TestMonitoringMixin, TestCase):
@@ -580,3 +586,325 @@ class TestModels(TestMonitoringMixin, TestCase):
         self.assertEqual(m.field_name, "test_related_3")
         # alert_field same as field_name
         self.assertEqual(m.alert_field, "test_related_3")
+
+    def test_device_group_alert_settings_resolution(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_ping = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        )
+        group_alert = group_ping.alertsettings
+        group_alert.custom_operator = ">"
+        group_alert.custom_threshold = 5
+        group_alert.custom_tolerance = 10
+        group_alert.is_active = False
+        group_alert.full_clean()
+        group_alert.save()
+
+        device = Device.objects.create(
+            name="test-device",
+            organization=org,
+            mac_address="00:11:22:33:44:55",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping, created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        self.assertTrue(created)
+        device_alert = AlertSettings(metric=device_ping)
+        device_alert.full_clean()
+        device_alert.save()
+        self.assertIsNone(device_alert.custom_threshold)
+        self.assertEqual(device_alert.threshold, 5)
+        self.assertEqual(device_alert.operator, ">")
+        self.assertEqual(device_alert.tolerance, 10)
+        self.assertFalse(device_alert.effective_is_active)
+
+        with self.subTest("Device custom values override group values"):
+            device_alert.custom_threshold = 3
+            device_alert.save()
+            self.assertEqual(device_alert.threshold, 3)
+            self.assertEqual(device_alert.operator, ">")
+            self.assertEqual(device_alert.tolerance, 10)
+
+        with self.subTest("Group falls back to metric defaults"):
+            group_alert.custom_operator = None
+            group_alert.custom_threshold = None
+            group_alert.custom_tolerance = None
+            group_alert.is_active = True
+            group_alert.save()
+            device_alert.custom_threshold = None
+            device_alert.save()
+            self.assertEqual(device_alert.threshold, 1)
+            self.assertEqual(device_alert.operator, "<")
+            self.assertEqual(device_alert.tolerance, 30)
+            self.assertTrue(device_alert.effective_is_active)
+
+    def test_device_group_metrics_created_and_deleted_with_group(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_id = str(group.pk)
+        group_metrics = Metric.objects.filter(content_type=group_ct, object_id=group_id)
+        self.assertTrue(group_metrics.exists())
+        for configuration in [
+            "ping",
+            "config_applied",
+            "cpu",
+            "disk",
+            "memory",
+            "iperf3",
+        ]:
+            metric = group_metrics.filter(configuration=configuration).first()
+            self.assertIsNotNone(metric, f"Missing group metric {configuration}")
+            self.assertTrue(AlertSettings.objects.filter(metric=metric).exists())
+        group.delete()
+        self.assertFalse(group_metrics.exists())
+
+    def test_legacy_disabled_iperf3_alerts_remain_disabled(self):
+        app_label = AlertSettings._meta.app_label
+        migration = (
+            "0014_alertsettings_is_active_overridden"
+            if app_label == "monitoring"
+            else "0006_alertsettings_is_active_overridden"
+        )
+        state = MigrationLoader(connection).project_state((app_label, migration))
+        HistoricalMetric = state.apps.get_model(app_label, "Metric")
+        HistoricalAlert = state.apps.get_model(app_label, "AlertSettings")
+        for name, configuration, active in (
+            ("Disabled Iperf3", "iperf3", False),
+            ("Enabled Iperf3", "iperf3", True),
+            ("Disabled Ping", "ping", False),
+        ):
+            metric = HistoricalMetric.objects.create(
+                name=name, key=name, configuration=configuration
+            )
+            HistoricalAlert.objects.create(metric=metric, is_active=active)
+        preserve_disabled_iperf3_alerts(
+            state.apps, SimpleNamespace(connection=connection)
+        )
+        self.assertEqual(
+            list(
+                HistoricalAlert.objects.filter(is_active_overridden=True).values_list(
+                    "metric__name", flat=True
+                )
+            ),
+            ["Disabled Iperf3"],
+        )
+
+    def test_backfill_creates_group_alert_settings_for_existing_groups(self):
+        app_label = AlertSettings._meta.app_label
+        migration = (
+            "0015_backfill_group_metrics"
+            if app_label == "monitoring"
+            else "0006_alertsettings_is_active_overridden"
+        )
+        state = MigrationLoader(connection).project_state((app_label, migration))
+        group = DeviceGroup(name="Existing group", organization=self._create_org())
+        group.save_base(raw=True)
+        metrics = Metric.objects.filter(
+            content_type=ContentType.objects.get_for_model(DeviceGroup),
+            object_id=str(group.pk),
+        )
+        self.assertFalse(metrics.exists())
+        backfill_group_metrics(state.apps, SimpleNamespace(connection=connection))
+        self.assertTrue(metrics.get(configuration="ping").alertsettings.is_active)
+        iperf3 = metrics.get(configuration="iperf3").alertsettings
+        self.assertFalse(iperf3.is_active)
+        self.assertFalse(iperf3.is_active_overridden)
+
+    def test_device_group_alert_settings_is_active(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_iperf3 = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="iperf3",
+        )
+        group_alert = group_iperf3.alertsettings
+        self.assertFalse(group_alert.is_active)
+        device = Device.objects.create(
+            name="test-device",
+            organization=org,
+            mac_address="00:11:22:33:44:55",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_iperf3, created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="iperf3",
+        )
+        self.assertTrue(created)
+        device_alert = AlertSettings(metric=device_iperf3, is_active=False)
+        device_alert.full_clean()
+        device_alert.save()
+        self.assertFalse(device_alert.is_active)
+        self.assertFalse(
+            device_alert.effective_is_active,
+            "An inactive group must keep Iperf3 alerts disabled",
+        )
+        group_alert.is_active = True
+        group_alert.save()
+        device_alert.refresh_from_db()
+        self.assertTrue(
+            device_alert.effective_is_active,
+            "Group is_active must be able to enable alerts for Iperf3",
+        )
+        device_alert.is_active = True
+        device_alert.save()
+        device_alert.is_active = False
+        device_alert.save()
+        device_alert.refresh_from_db()
+        self.assertFalse(
+            device_alert.effective_is_active,
+            "An explicit device disable must override group Iperf3 enablement",
+        )
+        group_alert.is_active = False
+        group_alert.save()
+        device_alert.refresh_from_db()
+        self.assertFalse(device_alert.effective_is_active)
+
+    def test_device_group_alert_device_disable_overrides_group(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_alert = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        ).alertsettings
+        self.assertTrue(group_alert.is_active)
+        device = Device.objects.create(
+            name="disabled-alert-device",
+            organization=org,
+            mac_address="00:11:22:33:44:57",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        device_alert = AlertSettings(metric=device_ping, is_active=False)
+        device_alert.full_clean()
+        device_alert.save()
+        self.assertFalse(device_alert.effective_is_active)
+        device_alert.is_active = True
+        device_alert.save()
+        group_alert.is_active = False
+        group_alert.save()
+        device_alert.refresh_from_db()
+        self.assertFalse(device_alert.effective_is_active)
+
+    def test_device_alert_can_override_group_with_metric_default(self):
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_alert = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        ).alertsettings
+        group_alert.custom_threshold = 7
+        group_alert.custom_operator = ">"
+        group_alert.custom_tolerance = 10
+        group_alert.save()
+        device = Device.objects.create(
+            name="default-override-device",
+            organization=org,
+            mac_address="00:11:22:33:44:58",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        device_alert = AlertSettings(
+            metric=device_ping,
+            custom_threshold=1,
+            custom_operator="<",
+            custom_tolerance=30,
+        )
+        device_alert.full_clean()
+        device_alert.save()
+        device_alert.refresh_from_db()
+        self.assertEqual(device_alert.custom_threshold, 1)
+        self.assertEqual(device_alert.custom_operator, "<")
+        self.assertEqual(device_alert.custom_tolerance, 30)
+        self.assertEqual(device_alert.threshold, 1)
+        self.assertEqual(device_alert.operator, "<")
+        self.assertEqual(device_alert.tolerance, 30)
+
+
+class TestGroupAlertSettingsCache(TestMonitoringMixin, TransactionTestCase):
+    def test_group_alert_settings_cache_follows_commit_and_rollback(self):
+        self.addCleanup(cache.clear)
+        org = self._create_org()
+        group = DeviceGroup.objects.create(name="Routers", organization=org)
+        group_ct = ContentType.objects.get_for_model(DeviceGroup)
+        group_ping = Metric.objects.get(
+            content_type=group_ct,
+            object_id=str(group.pk),
+            configuration="ping",
+        )
+        group_alert = group_ping.alertsettings
+        group_alert.custom_operator = ">"
+        group_alert.custom_threshold = 5
+        group_alert.custom_tolerance = 10
+        group_alert.save()
+        device = Device.objects.create(
+            name="test-device",
+            organization=org,
+            mac_address="00:11:22:33:44:56",
+            group=group,
+        )
+        device_ct = ContentType.objects.get_for_model(Device)
+        device_ping, _created = Metric._get_or_create(
+            content_type_id=device_ct.pk,
+            object_id=str(device.pk),
+            configuration="ping",
+        )
+        device_alert = AlertSettings(metric=device_ping)
+        device_alert.full_clean()
+        device_alert.save()
+        # Warm the cached group alert settings lookup.
+        self.assertEqual(device_alert.threshold, 5)
+        metric_table = Metric._meta.db_table
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(device_alert.threshold, 5)
+            self.assertEqual(device_alert.operator, ">")
+            self.assertEqual(device_alert.tolerance, 10)
+            self.assertTrue(device_alert.effective_is_active)
+            device_alert._is_crossed_by(10)
+        metric_queries = [
+            query["sql"]
+            for query in queries.captured_queries
+            if metric_table in query["sql"]
+        ]
+        self.assertEqual(
+            metric_queries,
+            [],
+            "Group alert settings lookup must be cached per metric group",
+        )
+        with transaction.atomic():
+            group_alert.custom_threshold = 6
+            group_alert.save()
+            self.assertEqual(device_alert.threshold, 6)
+            transaction.set_rollback(True)
+        self.assertEqual(device_alert.threshold, 5)
+        with transaction.atomic():
+            group_alert.custom_threshold = 7
+            group_alert.save()
+            self.assertEqual(device_alert.threshold, 7)
+        self.assertEqual(device_alert.threshold, 7)

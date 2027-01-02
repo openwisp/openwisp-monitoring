@@ -9,6 +9,13 @@ from .settings import MONITORING_TIMESERIES_RETRY_OPTIONS
 logger = logging.getLogger(__name__)
 
 
+def get_device_group_content_type():
+    from django.contrib.contenttypes.models import ContentType
+    from swapper import load_model
+
+    return ContentType.objects.get_for_model(load_model("config", "DeviceGroup"))
+
+
 def transaction_on_commit(func):
     with transaction.atomic():
         transaction.on_commit(func)

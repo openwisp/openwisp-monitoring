@@ -4,6 +4,30 @@ from django.contrib.auth.models import Permission
 from openwisp_controller.migrations import create_default_permissions, get_swapped_model
 
 
+def device_group_dependency():
+    if swapper.is_swapped("config", "DeviceGroup"):
+        return swapper.dependency("config", "DeviceGroup")
+    return swapper.dependency("config", "DeviceGroup", "0036_device_group")
+
+
+def backfill_group_metrics(apps, schema_editor):
+    from openwisp_monitoring.monitoring.utils import ensure_group_metrics
+
+    DeviceGroup = apps.get_model(swapper.get_model_name("config", "DeviceGroup"))
+    groups = DeviceGroup.objects.using(schema_editor.connection.alias).only("pk")
+    for group in groups.iterator():
+        ensure_group_metrics(group)
+
+
+def preserve_disabled_iperf3_alerts(apps, schema_editor):
+    label = swapper.get_model_name("monitoring", "AlertSettings")
+    AlertSettings = apps.get_model(label)
+    # Legacy rows do not distinguish default-off alerts from explicit disables.
+    AlertSettings.objects.using(schema_editor.connection.alias).filter(
+        metric__configuration="iperf3", is_active=False
+    ).update(is_active_overridden=True)
+
+
 def assign_permissions_to_groups(apps, schema_editor):
     create_default_permissions(apps, schema_editor)
     operators_read_only_admins_manage = [
