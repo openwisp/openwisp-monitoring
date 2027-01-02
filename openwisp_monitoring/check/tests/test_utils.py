@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.core import management
 from django.core.checks import Error
 from django.test import TestCase, TransactionTestCase
@@ -40,6 +41,17 @@ class TestUtils(TestDeviceMonitoringMixin, TransactionTestCase):
         check = Check(name="Test check")
         perform_check.delay(check.pk)
         mock.assert_called_with(f"The check with uuid {check.pk} has been deleted")
+
+    @patch("logging.Logger.warning")
+    @patch.object(Ping, "check", side_effect=SoftTimeLimitExceeded())
+    def test_perform_check_soft_time_limit_exceeded(self, mocked_check, mock_warn):
+        self._create_check()
+        check = Check.objects.get(check_type=self._PING)
+        perform_check.delay(check.pk)
+        self.assertEqual(mocked_check.call_count, 1)
+        mock_warn.assert_called_with(
+            f'Check "{check}" exceeded the task soft time limit'
+        )
 
 
 class TestCheckWifiClientsSnoozeSchedule(TestCase):
