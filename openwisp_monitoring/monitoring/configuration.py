@@ -419,7 +419,7 @@ DEFAULT_METRICS = {
                 "description": _(
                     "Disk usage in percentage, calculated using all the available partitions."
                 ),
-                "summary_labels": [_("Disk Usage")],
+                "summary_labels": [_("Average Disk Usage")],
                 "unit": "%",
                 "colors": [DEFAULT_COLORS[9]],
                 "order": 270,
@@ -474,7 +474,7 @@ DEFAULT_METRICS = {
                 "type": "scatter",
                 "title": _("Memory Usage"),
                 "description": _("Percentage of memory (RAM) being used."),
-                "summary_labels": [_("Memory Usage")],
+                "summary_labels": [_("Average Memory Usage")],
                 "unit": "%",
                 "colors": [DEFAULT_COLORS[4]],
                 "order": 250,
@@ -524,7 +524,7 @@ DEFAULT_METRICS = {
                     "Average CPU load, measured using the Linux load averages, "
                     "taking into account the number of available CPUs."
                 ),
-                "summary_labels": [_("CPU Load")],
+                "summary_labels": [_("Average CPU Load")],
                 "unit": "%",
                 "colors": [DEFAULT_COLORS[-3]],
                 "order": 260,
@@ -677,8 +677,8 @@ DEFAULT_METRICS = {
                 "fill": "none",
                 "description": _("Bitrate during Iperf3 test."),
                 "summary_labels": [
-                    _("TCP bitrate"),
-                    _("UDP bitrate"),
+                    _("Average TCP bitrate"),
+                    _("Average UDP bitrate"),
                 ],
                 "unit": "adaptive_prefix+bps",
                 "order": 280,
@@ -695,8 +695,8 @@ DEFAULT_METRICS = {
                 "title": _("Transferred Data"),
                 "description": _("Transferred Data during Iperf3 test."),
                 "summary_labels": [
-                    _("TCP transferred data"),
-                    _("UDP transferred data"),
+                    _("Total TCP transferred data"),
+                    _("Total UDP transferred data"),
                 ],
                 "unit": "adaptive_prefix+B",
                 "order": 290,
@@ -711,7 +711,7 @@ DEFAULT_METRICS = {
                 "connect_points": True,
                 "title": _("Retransmits"),
                 "description": _("Retransmits during Iperf3 test in TCP mode."),
-                "summary_labels": [_("Restransmits")],
+                "summary_labels": [_("Average retransmits")],
                 "unit": "",
                 "order": 300,
                 "query": chart_query["retransmits"],
@@ -725,7 +725,7 @@ DEFAULT_METRICS = {
                     "Jitter is a variance in latency measured using Iperf3 utility in UDP mode."
                 ),
                 "summary_labels": [
-                    _("Jitter"),
+                    _("Average jitter"),
                 ],
                 "unit": _(" ms"),
                 "order": 330,
@@ -741,8 +741,8 @@ DEFAULT_METRICS = {
                     "(Lost / Total) datagrams measured by Iperf3 test in UDP mode."
                 ),
                 "summary_labels": [
-                    _("Lost datagram"),
-                    _("Total datagram"),
+                    _("Average lost datagrams"),
+                    _("Average total datagrams"),
                 ],
                 "unit": "",
                 "order": 340,
@@ -757,7 +757,7 @@ DEFAULT_METRICS = {
                     "Indicates datagram loss % during Iperf3 test in UDP mode."
                 ),
                 "summary_labels": [
-                    _("Datagram loss"),
+                    _("Average datagram loss"),
                 ],
                 "unit": "%",
                 "order": 350,

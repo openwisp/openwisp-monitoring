@@ -124,3 +124,17 @@ class TestCheckWifiClientsSnoozeSchedule(TestCase):
     def test_valid_date_time_format(self):
         errors = check_wifi_clients_snooze_schedule(None)
         self.assertEqual(errors, [])
+
+    def test_leap_day_rejected(self):
+        for schedule in [("02-29", "03-01"), ("02-29 12:00", "03-01 13:00")]:
+            with self.subTest(schedule=schedule):
+                with patch.object(
+                    app_settings, "WIFI_CLIENTS_CHECK_SNOOZE_SCHEDULE", [schedule]
+                ):
+                    errors = check_wifi_clients_snooze_schedule(None)
+                expected_error = Error(
+                    f"Invalid date-time format: {schedule}",
+                    hint='Use format "MM-DD HH:MM", "MM-DD", or "HH:MM"',
+                    obj=self.setting_name,
+                )
+                self.assertIn(expected_error, errors)

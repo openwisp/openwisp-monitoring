@@ -28,6 +28,7 @@ from openwisp_utils.admin_theme.dashboard import DASHBOARD_TEMPLATES
 from openwisp_utils.tests import SeleniumTestMixin as BaseSeleniumTestMixin
 
 from ..device import settings as device_app_settings
+from .live_server import DashboardServerProcess
 
 Device = load_model("config", "Device")
 DeviceConnection = load_model("connection", "DeviceConnection")
@@ -377,6 +378,7 @@ class TestDashboardMap(
     TestGeoMixin,
     ChannelsLiveServerTestCase,
 ):
+    ProtocolServerProcess = DashboardServerProcess
     object_model = Device
     location_model = Location
     floorplan_model = Floorplan

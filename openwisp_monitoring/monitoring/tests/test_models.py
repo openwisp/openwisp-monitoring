@@ -45,6 +45,19 @@ class TestModels(TestMonitoringMixin, TestCase):
         self.assertEqual(metric.main_tags["date"], "2026-05-14")
         self.assertEqual(metric.extra_tags["date"], "2026-05-14")
 
+        with self.subTest("cached lookup and save"):
+            options = dict(
+                name="Dated metric",
+                configuration="test_metric",
+                main_tags={"date": date(2026, 5, 14)},
+            )
+            metric, created = Metric._get_or_create(**options)
+            self.assertTrue(created)
+            metric.name = "Renamed"
+            metric.save()
+            _, created = Metric._get_or_create(**options)
+            self.assertFalse(created)
+
     def test_chart_str(self):
         c = self._create_chart()
         self.assertEqual(str(c), c.label)
@@ -145,6 +158,90 @@ class TestModels(TestMonitoringMixin, TestCase):
         self.assertEqual(m.id, m2.id)
         self.assertEqual(m2.name, m.name)
         self.assertFalse(created)
+
+    def test_get_or_create_replaces_extra_tags(self):
+        options = dict(name="lan", configuration="test_metric")
+        Metric._get_or_create(**options, extra_tags={"a": "1", "b": "2"})
+        cases = (
+            ({"a": "1"}, {"a": "1"}),
+            ({"a": "3", "c": "4"}, {"a": "3", "c": "4"}),
+            ({}, {}),
+        )
+        for extra_tags, expected in cases:
+            with self.subTest(extra_tags=extra_tags):
+                metric, created = Metric._get_or_create(
+                    **options, extra_tags=extra_tags
+                )
+                self.assertFalse(created)
+                self.assertEqual(metric.extra_tags, expected)
+                metric.refresh_from_db()
+                self.assertEqual(metric.extra_tags, expected)
+
+        with self.subTest("extra_tags not passed"):
+            Metric._get_or_create(**options, extra_tags={"a": "1"})
+            metric, _ = Metric._get_or_create(**options)
+            metric.refresh_from_db()
+            self.assertEqual(metric.extra_tags, {"a": "1"})
+
+    def test_get_or_create_cache_invalidated(self):
+        obj = self._create_user()
+        ct = ContentType.objects.get_for_model(get_user_model())
+        for content_type in ({"content_type_id": ct.id}, {"content_type": ct}):
+            with self.subTest(content_type=list(content_type)[0]):
+                options = dict(
+                    name="lan traffic",
+                    configuration="test_metric",
+                    key="lan",
+                    object_id=str(obj.pk),
+                    main_tags={"ifname": "lan"},
+                    **content_type,
+                )
+                metric, created = Metric._get_or_create(**options)
+                self.assertTrue(created)
+                Metric._get_or_create(**options)
+                metric.delete()
+                metric, created = Metric._get_or_create(**options)
+                self.assertTrue(created)
+                metric.delete()
+
+    def test_get_or_create_omitted_and_empty_main_tags(self):
+        options = dict(name="lan", key="lan", configuration="test_metric")
+        with self.subTest("unfiltered lookup cached first"):
+            first, _ = Metric._get_or_create(**options, main_tags={"ifname": "wlan0"})
+            Metric._get_or_create(**options)
+            second, created = Metric._get_or_create(
+                **options, main_tags={}, extra_tags={"organization_id": "new"}
+            )
+            self.assertTrue(created)
+            self.assertNotEqual(first.pk, second.pk)
+            first.refresh_from_db()
+            self.assertNotIn("organization_id", first.extra_tags)
+            with self.assertRaises(Metric.MultipleObjectsReturned):
+                Metric._get_or_create(**options)
+
+        with self.subTest("empty tags lookup cached first"):
+            options = dict(name="wan", key="wan", configuration="test_metric")
+            Metric._get_or_create(**options, main_tags={"ifname": "wlan0"})
+            Metric._get_or_create(**options, main_tags={})
+            Metric._get_or_create(**options, main_tags={})
+            with self.assertRaises(Metric.MultipleObjectsReturned):
+                Metric._get_or_create(**options)
+
+    def test_tag_update_preserves_intervening_health_change(self):
+        options = dict(name="lan", key="lan", configuration="test_metric")
+        metric, _ = Metric._get_or_create(**options, extra_tags={"location_id": "old"})
+        Metric._get_or_create(**options, extra_tags={"location_id": "old"})
+        original_save = Metric.save
+
+        def concurrent_save(instance, *args, **kwargs):
+            Metric.objects.filter(pk=instance.pk).update(is_healthy=False)
+            return original_save(instance, *args, **kwargs)
+
+        with patch.object(Metric, "save", concurrent_save):
+            Metric._get_or_create(**options, extra_tags={"location_id": "new"})
+        metric.refresh_from_db()
+        self.assertIs(metric.is_healthy, False)
+        self.assertEqual(metric.extra_tags, {"location_id": "new"})
 
     def test_get_or_create_integrity_error(self):
         with patch.object(

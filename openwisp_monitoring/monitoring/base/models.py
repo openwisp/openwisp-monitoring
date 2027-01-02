@@ -51,9 +51,17 @@ def get_metric_cache_key(*args, **kwargs):
             kwargs.get("key", kwargs.get("name", kwargs.get("configuration")))
         )
     )
-    for key in ["content_type_id", "object_id", "configuration"]:
+    content_type_id = kwargs.get("content_type_id")
+    if content_type_id is None and kwargs.get("content_type"):
+        content_type_id = kwargs["content_type"].pk
+    cache_key.append("content_type_id={}".format(content_type_id))
+    for key in ["object_id", "configuration"]:
         cache_key.append("{}={}".format(key, kwargs.get(key)))
-    cache_key.append("main_tags={}".format(kwargs.get("main_tags", OrderedDict())))
+    if "main_tags" in kwargs:
+        main_tags = json.dumps(
+            kwargs["main_tags"], sort_keys=True, cls=DjangoJSONEncoder
+        )
+        cache_key.append("main_tags={}".format(main_tags))
     cache_key = ",".join(cache_key)
     return cache_key
 
@@ -176,10 +184,9 @@ class AbstractMetric(TimeStampedEditableModel):
             extra_tags = lookup_kwargs.pop("extra_tags", {})
             metric = cls._get_metric(**lookup_kwargs)
             created = False
-            if extra_tags != metric.extra_tags:
-                metric.extra_tags.update(kwargs["extra_tags"])
-                metric.extra_tags = cls._sort_dict(metric.extra_tags)
-                metric.save()
+            if "extra_tags" in kwargs and extra_tags != metric.extra_tags:
+                metric.extra_tags = extra_tags
+                metric.save(update_fields=["extra_tags", "modified"])
         except cls.DoesNotExist:
             try:
                 metric = cls(**kwargs)
@@ -202,18 +209,17 @@ class AbstractMetric(TimeStampedEditableModel):
 
     @classmethod
     def invalidate_cache(cls, instance, *args, **kwargs):
+        lookup = {
+            "name": instance.name,
+            "key": instance.key,
+            "content_type_id": instance.content_type_id,
+            "object_id": instance.object_id,
+            "configuration": instance.configuration,
+        }
+        cls._get_metric.invalidate(**lookup)
         if kwargs.get("created", False):
             return
-        cls._get_metric.invalidate(
-            **{
-                "name": instance.name,
-                "key": instance.key,
-                "content_type_id": instance.content_type_id,
-                "object_id": instance.object_id,
-                "configuration": instance.configuration,
-                "main_tags": instance.main_tags,
-            }
-        )
+        cls._get_metric.invalidate(**lookup, main_tags=instance.main_tags)
 
     @property
     def codename(self):
