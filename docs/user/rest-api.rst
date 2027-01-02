@@ -222,6 +222,13 @@ For e.g.:
 
     POST /api/v1/monitoring/device/{pk}/?key={key}&time={datetime}&current=true
 
+Devices can optionally compress the JSON body with gzip. Send
+``Content-Type: application/json`` and ``Content-Encoding: gzip`` with the
+compressed body. The server returns HTTP 400 for malformed gzip data or if
+either the compressed body or the decompressed JSON exceeds Django's
+``DATA_UPLOAD_MAX_MEMORY_SIZE``. If the setting is ``None``, a limit of
+2.5 MiB applies to each. Uncompressed JSON requests require no changes.
+
 The format used for Device Status is inspired by `NetJSON DeviceMonitoring
 <http://netjson.org/docs/what.html#devicemonitoring>`_.
 

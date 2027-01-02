@@ -1,6 +1,8 @@
+import gzip
 import json
 from copy import deepcopy
 from datetime import datetime, timedelta
+from io import BytesIO
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -8,10 +10,12 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
-from django.test import tag
+from django.db import transaction
+from django.test import override_settings, tag
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
+from rest_framework.exceptions import ParseError
 from swapper import load_model
 
 from openwisp_controller.config.tests.utils import CreateDeviceGroupMixin
@@ -24,6 +28,7 @@ from ... import settings as monitoring_settings
 from ...monitoring.configuration import DEFAULT_DASHBOARD_TRAFFIC_CHART
 from ...monitoring.signals import post_metric_write, pre_metric_write
 from ..api.serializers import WifiSessionSerializer
+from ..api.views import DeviceMetricView, GzipJSONParser
 from ..signals import device_metrics_received
 from . import DeviceMonitoringTestCase, TestWifiClientSessionMixin
 
@@ -468,6 +473,137 @@ class TestDeviceApi(AuthenticationMixin, TestGeoMixin, DeviceMonitoringTestCase)
         self.assertEqual(data["traces"][0][1][-1], 3.0)
         # expected upload wlan1
         self.assertEqual(data["traces"][1][1][-1], 1.5)
+
+    def test_gzip_parser_limits_input(self):
+        class ShortReadStream(BytesIO):
+            def read(self, size=-1):
+                return super().read(min(size, 8))
+
+        report = gzip.compress(b'{"type":"DeviceMonitoring"}')
+        stream = ShortReadStream(report + b"\x00\x00")
+        with override_settings(DATA_UPLOAD_MAX_MEMORY_SIZE=len(report)):
+            self.assertEqual(
+                GzipJSONParser().parse(ShortReadStream(report)),
+                {"type": "DeviceMonitoring"},
+            )
+            with self.assertRaises(ParseError):
+                GzipJSONParser().parse(stream)
+        self.assertEqual(stream.tell(), len(report) + 1)
+
+    @patch("openwisp_monitoring.device.api.views.write_device_metrics.delay")
+    def test_gzip_metrics(self, write):
+        device = self._create_device(organization=self._create_org())
+        url = self._url(device.pk, device.key)
+        data = self._data()
+        body = json.dumps(data).encode()
+        compressed = gzip.compress(body)
+        headers = {"content_type": "application/json", "HTTP_CONTENT_ENCODING": "GZip"}
+
+        with self.subTest("valid payload at limit"), override_settings(
+            DATA_UPLOAD_MAX_MEMORY_SIZE=len(body)
+        ):
+            response = self.client.post(
+                url, compressed, **{**headers, "HTTP_CONTENT_ENCODING": " GZip "}
+            )
+            self.assertEqual(response.status_code, 200)
+            write.assert_called_once()
+            self.assertEqual(write.call_args.args[:2], (str(device.pk), data))
+        write.reset_mock()
+
+        with self.subTest("compressed size limit"), override_settings(
+            DATA_UPLOAD_MAX_MEMORY_SIZE=len(body) + 1
+        ):
+            # Gzip padding changes the input size without changing the JSON.
+            at_limit = compressed.ljust(len(body) + 1, b"\x00")
+            response = self.client.post(url, at_limit, **headers)
+            self.assertEqual(response.status_code, 200)
+            write.assert_called_once()
+            write.reset_mock()
+            response = self.client.post(url, at_limit + b"\x00", **headers)
+            self.assertEqual(response.status_code, 400)
+            write.assert_not_called()
+
+        for case, payload in (
+            ("invalid header", b"invalid"),
+            ("truncated trailer", compressed[:-1]),
+            ("invalid JSON", gzip.compress(b"{")),
+            ("invalid metrics", gzip.compress(b'{"interfaces": []}')),
+            ("oversized", gzip.compress(body + b" ")),
+            ("multiple members over limit", compressed + gzip.compress(b" ")),
+        ):
+            with self.subTest(case), override_settings(
+                DATA_UPLOAD_MAX_MEMORY_SIZE=len(body)
+            ):
+                response = self.client.post(url, payload, **headers)
+                self.assertEqual(response.status_code, 400)
+                write.assert_not_called()
+
+        with self.subTest("default upload limits"), override_settings(
+            DATA_UPLOAD_MAX_MEMORY_SIZE=None
+        ):
+            padded = body.ljust(2_621_440)  # 2.5 MiB of valid JSON including whitespace
+            response = self.client.post(url, gzip.compress(padded), **headers)
+            self.assertEqual(response.status_code, 200)
+            write.assert_called_once()
+            write.reset_mock()
+            response = self.client.post(url, gzip.compress(padded + b" "), **headers)
+            self.assertEqual(response.status_code, 400)
+            write.assert_not_called()
+            # With compression disabled, the gzip framing puts the input over the limit.
+            response = self.client.post(
+                url, gzip.compress(padded, compresslevel=0), **headers
+            )
+            self.assertEqual(response.status_code, 400)
+            write.assert_not_called()
+
+        with self.subTest("device key from another organization"):
+            other = self._create_device(organization=self._create_org(name="other"))
+            response = self.client.post(
+                self._url(device.pk, other.key), compressed, **headers
+            )
+            self.assertEqual(response.status_code, 403)
+            write.assert_not_called()
+
+    @patch("openwisp_monitoring.device.api.views.write_device_metrics.delay")
+    def test_changed_device_key_after_cached_post(self, write):
+        device = self._create_device(organization=self._create_org())
+        data = self._data()
+        old_key = device.key
+        response = self._post_data(device.pk, old_key, data)
+        self.assertEqual(response.status_code, 200)
+
+        cache_key = DeviceMetricView.get_object.get_cache_key(None, device.pk)
+        previous_device = cache.get(cache_key)
+        self.assertIsNotNone(previous_device)
+        with self.captureOnCommitCallbacks(execute=True):
+            device.key = uuid4().hex
+            device.save(update_fields=["key"])
+            self.assertIsNotNone(cache.get(cache_key))
+        self.assertIsNone(cache.get(cache_key))
+        # Simulate an earlier lookup writing its result after invalidation.
+        cache.set(cache_key, previous_device)
+        write.reset_mock()
+        response = self._post_data(device.pk, device.key, data)
+        self.assertEqual(response.status_code, 200)
+        write.assert_called_once()
+
+        write.reset_mock()
+        response = self._post_data(device.pk, old_key, data)
+        self.assertEqual(response.status_code, 403)
+        write.assert_not_called()
+
+    @patch("openwisp_monitoring.device.api.views.write_device_metrics.delay")
+    def test_rolled_back_key_change_keeps_cached_device(self, write):
+        device = self._create_device(organization=self._create_org())
+        response = self._post_data(device.pk, device.key, self._data())
+        self.assertEqual(response.status_code, 200)
+        cache_key = DeviceMetricView.get_object.get_cache_key(None, device.pk)
+        with self.captureOnCommitCallbacks(execute=True):
+            with transaction.atomic():
+                device.key = uuid4().hex
+                device.save(update_fields=["key"])
+                transaction.set_rollback(True)
+        self.assertIsNotNone(cache.get(cache_key))
 
     def test_200_no_date_supplied(self):
         o = self._create_org()
